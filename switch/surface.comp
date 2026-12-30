@@ -1,0 +1,21 @@
+#version 460
+// RGB565 and D16 use a whole word for each horizontal pair of pixels.
+// One warp transfers an 8x8 tile, reversing Y between PICA and deko3d.
+layout(local_size_x=4,local_size_y=8) in;
+layout(std430,binding=0) buffer Memory { uint m[4194304]; };
+layout(std430,binding=1) buffer Linear { uint pixels[2097152]; };
+
+void main() {
+    uint x=gl_LocalInvocationID.x,y=7u-gl_LocalInvocationID.y;
+    uint pair=(y&1u)|((x&1u)<<1)|((y&2u)<<1)|((x&2u)<<2)|((y&4u)<<2);
+    uint tile=(m[3]/8-1-gl_WorkGroupID.y)*(m[2]/8)+gl_WorkGroupID.x;
+    uint src=tile*32+pair;
+    uint pos=gl_GlobalInvocationID.y*(m[2]/2)+gl_GlobalInvocationID.x;
+#ifdef LOAD16
+    if((m[8]&1u)==0u) pixels[pos]=m[m[0]+src];
+    if(m[6]!=0u && (m[8]&2u)==0u) pixels[pos+1048576u]=m[m[1]+src];
+#else
+    m[m[0]+src]=pixels[pos];
+    if(m[6]!=0u) m[m[1]+src]=pixels[pos+1048576u];
+#endif
+}

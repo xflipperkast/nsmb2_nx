@@ -34,16 +34,22 @@ patch("namespace pica {", """namespace pica {
 bool start_mesh(unsigned);
 void mesh_triangle(const Vertex&,const Vertex&,const Vertex&,unsigned);
 """)
-patch("void draw(bool indexed) {", '#include "geometry.inc"\nvoid draw(bool indexed) {')
+patch("void draw(bool indexed) {", '#include "geometry.inc"\n#include "submit_model.inc"\nvoid draw(bool indexed) {')
 # Keep the shaded data in its cache slot. The reference stays valid
 # through assembly because no other draw can replace a slot in this loop.
 patch("    if (n >= 512) {","    if (n >= 512 || (native && indexed && n >= 96)) {")
+patch("    if (n >= 512 || (native && indexed && n >= 96)) {", """    if(native && indexed && n>=96 && n<=262144 &&
+       (wide ? submit_model<true>(loader,map,{},{},n,[&](unsigned i){ return load16(indices+2*i); },w)
+             : submit_model<true>(loader,map,{},{},n,[&](unsigned i){ return indices[i]; },w))) {
+        dense_indices+=n;
+    } else if (n >= 512 || (native && indexed && n >= 96)) {""")
 patch("static std::vector<Vertex> shaded;", "static std::vector<Vertex> scratch;")
-patch("        shaded.resize(unique.size());", """        auto lookup_start=std::chrono::steady_clock::now();
+patch("        shaded.resize(unique.size());", """        if(!submit_model(loader,map,unique,slot,n,index_at,w)) {
+        auto lookup_start=std::chrono::steady_clock::now();
         auto *mesh=native ? match_mesh(loader,map,unique) : nullptr;
         auto shade_start=std::chrono::steady_clock::now();
         lookup_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(shade_start-lookup_start).count(),std::memory_order_relaxed);
-        auto &shaded=mesh ? mesh->vertices : scratch;
+        auto &shaded=mesh ? *mesh->vertices : scratch;
         bool hit=mesh && !shaded.empty();
         static std::vector<uint8_t> scratch_clip;
         auto &clip=mesh ? mesh->clip : scratch_clip;
@@ -81,7 +87,8 @@ patch("        });\n        for (uint32_t i = 0; i < n; i++) assembler.push", ""
 # Use references for complete triangle lists. Preserve partial primitives
 # at either end for subsequent draws and keep strip/fan winding unchanged.
 patch("        for (uint32_t i = 0; i < n; i++) assembler.push(shaded[size_t(slot[index_at(i)])]);",
-      """        auto vertex_at=[&](uint32_t i)->const Vertex& { return shaded[size_t(slot[index_at(i)])]; };
+      """        if(!submit_shaded(mesh,shaded,clip,slot,n,index_at)) {
+        auto vertex_at=[&](uint32_t i)->const Vertex& { return shaded[size_t(slot[index_at(i)])]; };
         uint32_t i=0, topology=(regs[PRIMITIVE_CONFIG]>>8)&3;
         bool fast=!deferring && draw_log_state!=2 && start_mesh(topology==1 || topology==2 ? n : n/3);
         auto triangle=[&](unsigned a,unsigned b,unsigned c) {
@@ -107,9 +114,11 @@ patch("        for (uint32_t i = 0; i < n; i++) assembler.push(shaded[size_t(slo
             assembler.next=next;
             assembler.ready=true;
         }
-        for(;i<n;i++) assembler.push(vertex_at(i));""")
+        for(;i<n;i++) assembler.push(vertex_at(i));
+        }""")
+patch("        for (uint32_t index : unique) slot[index] = -1;", "        }\n        for (uint32_t index : unique) slot[index] = -1;")
 # Prepare a compact scatter list once per draw.
-patch("struct OutputMap {", '#include "model_output.inc"\nstruct OutputMap {\n    ModelOutput model;')
+patch("struct OutputMap {", 'struct OutputMap {\n    ModelOutput model;')
 patch("            reg++;\n        }\n    }\n};","            reg++;\n        }\n        model.prepare(src,dst,used);\n    }\n};")
 patch("    int8_t semantic[16][4];", """    int8_t semantic[16][4];
     uint8_t src[28],dst[28],used=0;""")
@@ -137,7 +146,7 @@ pica = pica.replace("ShaderSetup vs;", """ShaderSetup vs;
 using Native = void (*)(const ShaderSetup&, const Vec4*, Vec4*, uint8_t*);
 Native find_native(const ShaderSetup &, uint32_t);
 Native prepare_skin(Native,const ShaderSetup &,uint8_t *);
-std::atomic<unsigned> skin_vertices{};
+std::atomic<unsigned> dense_indices{},skin_vertices{},model_candidates{},model_vertices{};
 std::atomic<unsigned> native_vertices{}, other_vertices{}, reused_vertices{}, mesh_misses{}, small_vertices{};
 std::atomic<int64_t> lookup_ns{}, shade_ns{};""")
 pica = pica.replace("Vertex shade(", '#include "vertex_cache.inc"\nVertex shade(')
@@ -175,8 +184,28 @@ patch("    }\n    time_vertices +=", """        if(native) {
     time_vertices +=""")
 patch("        assembler.push(shade(immediate, OutputMap()));", """        if(native) native_vertices.fetch_add(1,std::memory_order_relaxed);
         assembler.push(shade(immediate, OutputMap()));""")
+# Keep processing every register write and jump for the second eye.
+# Limit suppression to the main 256x416 color buffer, including immediate
+# vertices. The assembler cannot carry partial primitives across eyes.
+patch("void draw(bool indexed) {", """bool omit_eye_draw() {
+    return mono_eye && ((regs[COLOR_ADDR]&0xfffffff)<<3)==0x180b8000 &&
+        (regs[FB_DIM]&0x7ff)==256 && ((regs[FB_DIM]>>12)&1023)==415;
+}
+void draw(bool indexed) {
+    if(omit_eye_draw()) { assembler.reset(); return; }""")
+patch("        immediate_count = 0;\n        begin_draw();", "        immediate_count = 0;\n        if(omit_eye_draw()) { assembler.reset(); return; }\n        begin_draw();")
+pica='namespace pica { thread_local bool mono_eye=false; }\n'+pica
+patch("void process_command_list(uint32_t addr, uint32_t size) {",
+      '#include "command_burst.inc"\nvoid process_command_list(uint32_t addr, uint32_t size) {')
+patch("            jump = write(id, value, mask);", """            jump = write(id, value, mask);
+            if(extra>=4 && !consecutive && mask==~0u && extra<=unsigned(end-p) &&
+               write_burst(id,p,extra)) {
+                p+=extra+(extra&1);
+                continue;
+            }""")
 assert pica.count("flush_draws();") == 1
 pica = pica.replace("flush_draws();", "flush_draws(); ::finish_draw();")
+pica = '#include "indexed_model.h"\n' + pica
 (out / "pica.cpp").write_text("#include <arm_acle.h>\nvoid finish_draw();\n" + pica)
 raster = (src / "video/raster.cpp").read_text()
 # PICA render-target IDs 2/3 are reversed relative to the GX transfer and
@@ -198,8 +227,17 @@ raster = raster.replace(marker,marker+"""
     // A different color surface already mandates a separate graphics
     // packet. Start it now while the next surface's vertices are shaded.
     if(!batch.empty() && batch.back().st.color!=cur.color) flush_draws();
+    // Bound the target addresses once as the batch grows. Most textures
+    // are outside this interval and need no walk over earlier draw states.
+    static uintptr_t low=UINTPTR_MAX,high=0;
+    auto extend=[&](uint8_t *base,size_t len) {
+        if(!base) return;
+        low=std::min(low,uintptr_t(base));
+        high=std::max(high,uintptr_t(base)+len);
+    };
     for(unsigned u=0;u<3;u++) if(cur.sample_tex[u]) {
         auto &tex=cur.tex[u];
+        if(batch.empty() || uintptr_t(tex.data)>=high || uintptr_t(tex.data)+tex.bytes<=low) continue;
         auto reads=[&](uint8_t *base,size_t len) {
             return base && uintptr_t(tex.data)<uintptr_t(base)+len &&
                    uintptr_t(base)<uintptr_t(tex.data)+tex.bytes;
@@ -212,17 +250,24 @@ raster = raster.replace(marker,marker+"""
                 break;
             }
         }
-    }""")
+    }
+    if(batch.empty()) { low=UINTPTR_MAX; high=0; }
+    extend(cur.color,size_t(cur.width)*cur.height*cur.color_bpp);
+    extend(cur.depth,size_t(cur.width)*cur.height*cur.depth_bpp);""")
 prefix = """
 #include <array>
 #include <bit>
 #include <functional>
+#include "indexed_model.h"
+#include <atomic>
+namespace pica { extern std::atomic<unsigned> model_vertices; }
 void pack_parallel(size_t,const std::function<void(size_t,size_t)>&);
 #include <map>
 #include <vector>
 #include <cstdint>
 #include <cstring>
 bool dispatch_tiles(std::vector<uint32_t>&,const std::vector<uint32_t>&,uint8_t*,size_t,uint8_t*,size_t,unsigned);
+namespace pica { struct LightingState; unsigned pack_lights(const LightingState&,std::vector<uint32_t>&); }
 void count_cpu(unsigned);
 void count_indexed(unsigned);
 void count_projected(unsigned);
@@ -231,6 +276,7 @@ void finish_draw();
 void count_merge(unsigned);
 void sync_source(const void*,size_t);
 """
+raster = raster.replace("    std::vector<Triangle> tris;", "    std::vector<Triangle> tris;\n    std::unique_ptr<IndexedModel> model;")
 start = raster.index("// ---- worker pool ----")
 end = raster.index("// ---- clipping", start)
 raster = raster[:start] + '#include "tiles.inc"\n' + raster[end:]
@@ -272,6 +318,12 @@ bool start_mesh(unsigned count) {
     if(gpu::active() || cur.skip || cur.wide || !cur.color ||
        cur.width>1024 || cur.height>1024 || !eligible(cur)) return false;
     triangles.reserve(std::min(count,8192u));
+    return true;
+}
+bool queue_model(IndexedModel &&model) {
+    if(!triangles.empty() || !(cur.half_w>0 && cur.half_w<=1024 &&
+                               cur.half_h>0 && cur.half_h<=1024)) return false;
+    batch.push_back({cur,{},std::make_unique<IndexedModel>(std::move(model))});
     return true;
 }
 void mesh_triangle(const Vertex &a,const Vertex &b,const Vertex &c,unsigned outside) {
@@ -324,7 +376,21 @@ bool lcd_changed(int screen,uint32_t addr,uint32_t stride,uint32_t format,int wi
 """)
 
 gsp = (src / "hle/gsp.cpp").read_text()
-gsp = gsp.replace("namespace hle {", """namespace pica {
+gsp = gsp.replace("    std::mutex gx_lock;", "    std::mutex gx_lock;\n    MonoDisplay mono;")
+gsp = gsp.replace("        switch (c[0] & 0xFF) {", """        auto mirror=mono.command(c);
+        switch (c[0] & 0xFF) {""")
+gsp = gsp.replace("            if (command_lists++", """            pica::mono_eye=mono.right;
+            if (command_lists++""")
+gsp = gsp.replace("            raise(P3D);", """            pica::mono_eye=false;
+            raise(P3D);""")
+gsp = gsp.replace("            pica::display_transfer(c[1]", """            if(mirror) {
+                std::memcpy(mem::ptr(c[2]),mem::ptr(mirror),MonoDisplay::bytes);
+                count_mono();
+            } else pica::display_transfer(c[1]""")
+gsp = gsp.replace("namespace hle {", """#include "mono.h"
+void count_mono();
+namespace pica {
+extern thread_local bool mono_eye;
 bool lcd_changed(int,uint32_t,uint32_t,uint32_t,int);
 }
 namespace hle {""",1)

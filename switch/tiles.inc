@@ -130,7 +130,8 @@ struct PackJob {
         auto &st=*source;
         for(unsigned i=0;i<count;i++) {
             const auto &t=triangles[i];
-            unsigned base=geometry+i*(st.lighting?54:48);
+            bool gpuLight=words[state+12]>1;
+            unsigned base=geometry+i*(gpuLight?69:st.lighting?54:48);
             auto index=words.data()+words[7]+3*(first+i);
             auto dst=words.data()+base;
             dst[0]=state; dst[1]=textures;
@@ -150,7 +151,8 @@ struct PackJob {
                     index[j]=(base<<2)|j;
                     prev={&v,index[j]};
                     memcpy(dst+3+15*j,&v,15*sizeof(float));
-                    if(st.lighting) {
+                    if(gpuLight) memcpy(dst+48+7*j,v.attr+11,7*sizeof(float));
+                    else if(st.lighting) {
                         // Raw quaternion and view are already before perspective division.
                         lightHits+=lighting.lookup(v,dst[48+2*j],dst[49+2*j],st,true);
                         ++lightCalls;
@@ -163,7 +165,8 @@ struct PackJob {
                     index[j]=(base<<2)|j;
                     dst[3+j]=uint16_t(t.x[j]) | (uint32_t(uint16_t(t.y[j]))<<16);
                     memcpy(dst+6+13*j,&t.v[j].z,13*sizeof(float));
-                    if(st.lighting) {
+                    if(gpuLight) memcpy(dst+48+7*j,t.v[j].attr+11,7*sizeof(float));
+                    else if(st.lighting) {
                         lightHits+=lighting.lookup(t.v[j],dst[45+2*j],dst[46+2*j],st);
                         ++lightCalls;
                     }
@@ -173,6 +176,24 @@ struct PackJob {
         return true;
     }
 };
+
+// Recover from an unsupported lighting state, packet limit or queue failure.
+// The rest of the batch might already refer to different guest registers.
+static void expand_model(Draw &d) {
+    if(!d.model) return;
+    auto saved=cur;
+    auto pending=std::move(triangles);
+    triangles.clear();
+    cur=d.st;
+    auto vertices=d.model->replay();
+    const auto &idx=d.model->indices;
+    for(size_t i=0;i<idx.size();i+=3)
+        draw_triangle(vertices[idx[i]],vertices[idx[i+1]],vertices[idx[i+2]]);
+    d.tris=std::move(triangles);
+    d.model.reset();
+    triangles=std::move(pending);
+    cur=saved;
+}
 
 static bool submit_tiles(size_t first, size_t end,const State *z) {
     const auto &s=batch[first].st;
@@ -208,10 +229,12 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     words[4]=s.color_format; words[5]=cb ? s.color_bpp : 0;
     words[6]=db ? z->depth_bpp : 0;
     std::map<std::pair<const void *,unsigned>,unsigned> uploads;
+    struct ModelRange { const IndexedModel *model; unsigned first; };
+    std::vector<ModelRange> models;
     unsigned duplicates=0,tris=0,projected=0,lightHits=0,lightCalls=0;
     for (size_t i=first;i<end;++i) {
         auto &d=batch[i];
-        if(!hardware) project_fallback(d);
+        if(!hardware) { expand_model(d); project_fallback(d); }
         auto &st=d.st;
         unsigned state=words.size();
         words.insert(words.end(), {
@@ -267,9 +290,35 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
         }
         float viewport[]={st.half_w,st.half_h,st.vx,st.vy,st.depth_scale,st.depth_offset};
         unsigned vp=hardware ? copy(viewport,sizeof viewport) : 0;
+        if(hardware && st.lighting) words[state+12]=pack_lights(*st.light,words);
+        if(d.model && words[state+12]==1) expand_model(d);
         unsigned geometry=words.size();
+        if(d.model) {
+            const auto &model=*d.model;
+            bool shaded=bool(model.shaded);
+            static_assert(sizeof(Vertex)==96 && POS==0 && QUAT==4 && COLOR==8 &&
+                          TEX0==12 && TEX1==14 && TEX0_W==16 && VIEW==18 && TEX2==22);
+            size_t endWord=geometry+(shaded ? 4+24*model.shaded->size() :
+                                     IndexedModel::header+model.stream.size());
+            if(endWord>0x400000) return false;
+            if(shaded) {
+                words.insert(words.end(),{state,textures,vp,geometry});
+                copy(model.shaded->data(),model.shaded->size()*sizeof(Vertex));
+            } else {
+                words.insert(words.end(),{state,textures,vp,model.mode});
+                copy(model.constants,sizeof model.constants);
+                unsigned base=copy(model.stream.data(),model.stream.size()*4);
+                words[base]=geometry;
+            }
+            models.push_back({&model,tris});
+            unsigned n=model.indices.size();
+            tris+=n/3;
+            // The high bit distinguishes model index counts from triangle packet ends.
+            records.insert(records.end(),{state,textures,geometry,0x80000000u|(unsigned(shaded)<<30)|(st.cull<<28)|n});
+            continue;
+        }
         if(hardware) {
-            unsigned stride=st.lighting ? 54 : 48;
+            unsigned stride=words[state+12]>1 ? 69 : st.lighting ? 54 : 48;
             if(d.tris.size()>(0x400000-std::min(geometry,0x400000u))/stride) return false;
             words.resize(geometry+d.tris.size()*stride);
             for(unsigned k=0;k<d.tris.size();k+=128) {
@@ -332,6 +381,10 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
         words[7]=words.size();
         if(words.size()+size_t(tris)*3>0x400000) return false;
         words.resize(words.size()+tris*3);
+        for(const auto &range:models) {
+            auto out=words.data()+words[7]+3*range.first;
+            memcpy(out,range.model->indices.data(),4*range.model->indices.size());
+        }
         auto pack=[&](size_t a,size_t b) {
             for(;a<b;a++) jobs[a].valid=jobs[a].write(words);
         };
@@ -349,7 +402,9 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     if(lightCalls) ::count_lighting(lightHits,lightCalls);
     if(duplicates) ::count_indexed(duplicates);
     if(projected) ::count_projected(projected);
-    return ::dispatch_tiles(words,records,s.color,cb,depth,db,tris);
+    if(!::dispatch_tiles(words,records,s.color,cb,depth,db,tris)) return false;
+    for(const auto &range:models) model_vertices+=range.model->vertexCount;
+    return true;
 }
 
 static void render_tiles() {
@@ -365,7 +420,7 @@ static void render_tiles() {
                n.color_format!=s.color_format || !eligible(n)) break;
             // Keep a single depth attachment through color-only overlays.
             // Draws without a depth buffer explicitly disable all Z/S operations.
-            if((!graphics || s.depth) && (n.depth!=s.depth || n.depth_format!=s.depth_format)) break;
+            if(!graphics && (n.depth!=s.depth || n.depth_format!=s.depth_format)) break;
             if(graphics && end-i==1024) break;
             if(n.depth && (!graphics || n.depth_test || n.depth_write || n.stencil)) {
                 if(z && (n.depth!=z->depth || n.depth_format!=z->depth_format)) break;
@@ -381,6 +436,7 @@ static void render_tiles() {
         ::finish_draw();
         if (end==i) ++end;
         for (;i<end;++i) {
+            expand_model(batch[i]);
             project_fallback(batch[i]);
             ::count_cpu(batch[i].tris.size());
             for (auto &t:batch[i].tris) rasterize(batch[i].st,t,t.miny,t.maxy);

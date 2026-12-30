@@ -23,7 +23,7 @@ internal = (video / "internal.h").read_text()
 semantics = internal[internal.index("enum Semantic"):internal.index("// Vertex shader program")]
 projection = raster_src[raster_src.index("struct ScreenVertex"):raster_src.index("void shade_pixel")]
 geometry = raster_src[raster_src.index("struct Triangle"):raster_src.index("// scan-converts rows")]
-lighting = tiles[tiles.index("struct LightingCache"):tiles.index("static bool submit_tiles")]
+lighting = tiles[tiles.index("struct LightingCache"):tiles.index("// Recover from an unsupported lighting state")]
 raw = tiles[tiles.index("static void queue_projection"):tiles.index("// The light registers")]
 test = r"""
 #include <algorithm>
@@ -31,6 +31,7 @@ test = r"""
 #include <thread>
 #include <cmath>
 #include <cassert>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <cstdint>
@@ -79,7 +80,7 @@ void test_dependencies() {
     assert(waits==2);
 }
 
-""" + Path("switch/graphics.inc").read_text().split("// Render in the PICA")[0] + r"""
+""" + Path("switch/graphics.inc").read_text().split("// The last attribute is an instance constant")[0] + r"""
 namespace mesh_test {
 struct Vec4 { float v[4]; float &operator[](unsigned i){return v[i];} };
 struct Vertex { Vec4 pos; };
@@ -133,28 +134,28 @@ void check() {
     for(unsigned i=0;i<64;i++) indices.push_back(i);
     auto miss=[&] {
         auto slot=match_mesh(l,m,indices);
-        assert(slot && slot->vertices.empty());
-        slot->vertices.resize(64);
+        assert(slot && slot->vertices->empty());
+        slot->vertices->resize(64);
         uint8_t reads[3][128]{};
         reads[2][95]=1;
         reads[1][5]=1;
         reads[0][0]=1;
         slot->record(reads);
-        assert(match_mesh(l,m,indices)->vertices.size()==64);
+        assert(match_mesh(l,m,indices)->vertices->size()==64);
     };
     miss();
     data[255]=8; // padding
-    assert(match_mesh(l,m,indices)->vertices.size()==64);
+    assert(match_mesh(l,m,indices)->vertices->size()==64);
     data[254]=9; miss();
     std::swap(indices[0],indices.back()); miss();
     native++; miss();
     vs.f[94].v[3]=1;
-    assert(match_mesh(l,m,indices)->vertices.size()==64);
+    assert(match_mesh(l,m,indices)->vertices->size()==64);
     vs.f[95].v[3]=1; miss();
     vs.f[5].v[1]=1; miss();
     vs.f[0].v[2]=1; miss();
     vs.f[0].v[2]=0;
-    assert(match_mesh(l,m,indices)->vertices.size()==64);
+    assert(match_mesh(l,m,indices)->vertices->size()==64);
     vs.b++; miss();
     fixed_attr[1].v[0]=1; miss();
     m.dst[0]++; miss();
@@ -251,9 +252,10 @@ void check() {
     cur.cull=2;
     queue_projection(v[0],v[1],v[2]);
     assert(triangles.size()==1 && triangles[0].area==0);
-    for(bool lit:{false,true}) {
+    for(unsigned mode:{0u,1u,2u}) {
+        bool lit=mode!=0;
         cur.lighting=lit;
-        unsigned stride=lit?54:48, n=269;
+        unsigned stride=mode==2?69:lit?54:48, n=269;
         std::vector<Triangle> mesh(n,triangles[0]);
         for(unsigned j=0;j<n;j++) {
             mesh[j].area=j%2;
@@ -262,6 +264,7 @@ void check() {
         }
         std::vector<uint32_t> one(32+n*(stride+3),0);
         one[7]=32+n*stride;
+        one[9+12]=mode;
         auto parallel=one;
         PackJob all{&cur,mesh.data(),n,32,0,9,10,11};
         assert(all.write(one));
@@ -273,6 +276,11 @@ void check() {
         part(256,n-256);
         a.join(); b.join();
         assert(one==parallel);
+        if(mode==2) {
+            assert(all.lightCalls==0);
+            for(unsigned k=0;k<2;k++) for(unsigned j=0;j<3;j++)
+                assert(!memcmp(one.data()+32+k*stride+48+7*j,mesh[k].v[j].attr+11,28));
+        }
         auto idx=one.data()+one[7];
         assert(idx[0]==128 && idx[3]==(32+stride)*4);
         assert(idx[6]==idx[0] && idx[7]!=idx[1]);
@@ -470,7 +478,7 @@ void check() {
     # Compare emitted triangles and residual assembler state for every
     # list alignment, including a partial triangle from the preceding draw.
     assembler = pica[pica.index("struct Assembler {"):pica.index("} assembler;")+12]
-    loop = pica[pica.index("        auto vertex_at="):pica.index("        if (!shaded.empty())")]
+    loop = pica[pica.index("        auto vertex_at="):pica.index("        }\n        if (!shaded.empty())")]
     test += r"""
 namespace assembly_test {
 enum { PRIMITIVE_CONFIG };
@@ -541,6 +549,61 @@ int main() {
                     str(exe)], input=worker_test, text=True, check=True)
     subprocess.run([exe], check=True, timeout=30)
     print("4096 vertex batches and 16 worker shutdowns passed")
+    # Compare multiword port writes with the runtime's register handler.
+    uniforms = reference[reference.index("uint32_t float_buffer"):reference.index("// ---- vertex loading")]
+    writer = reference[reference.index("int write(uint32_t id"):reference.index("uint32_t byte_mask(")]
+    ports = r"""
+#include <algorithm>
+#include <cassert>
+#include <random>
+#include "internal.h"
+namespace pica {
+uint32_t regs[REG_COUNT],lighting_lut[24][256],fog_lut[128],lighting_lut_version;
+ShaderSetup vs;
+struct { void reset() {abort();} } assembler;
+void draw(bool) {abort();}
+void write_fixed_attr(uint32_t) {abort();}
+""" + uniforms + writer + r"""
+#include "command_burst.inc"
+void check_ports() {
+    std::mt19937 rnd(11);
+    uint32_t values[2050];
+    for(auto port:{VS_CODE_DATA,VS_SWIZZLE_DATA,VS_FLOAT_DATA,FOG_LUT_DATA,LIGHTING_LUT_DATA})
+    for(unsigned iter=0;iter<128;iter++) {
+        unsigned n=4+rnd()%2044;
+        for(auto &v:values) v=rnd();
+        uint32_t at=rnd()|0x80000000u;
+        uint32_t reg=port+(rnd()&7);
+        auto run=[&](bool burst) {
+            memset(regs,0,sizeof regs); memset(&vs,0,sizeof vs);
+            memset(lighting_lut,0,sizeof lighting_lut); memset(fog_lut,0,sizeof fog_lut);
+            float_words=0; lighting_lut_version=0;
+            regs[VS_FLOAT_INDEX]=regs[VS_CODE_INDEX]=regs[VS_SWIZZLE_INDEX]=regs[FOG_LUT_INDEX]=at;
+            regs[LIGHTING_LUT_INDEX]=at%(24*256);
+            for(unsigned i=0;i<1+iter%4;i++) write(reg,values[i],~0u);
+            if(burst) assert(write_burst(reg,values,n));
+            else for(unsigned i=0;i<n;i++) write(reg,values[i],~0u);
+            // Complete any partial float, exposing stale buffered words.
+            for(unsigned i=0;i<4;i++) write(reg,i,~0u);
+        };
+        run(false);
+        auto expected=vs;
+        uint32_t lut[24][256],fog[128],ports[REG_COUNT];
+        memcpy(lut,lighting_lut,sizeof lut); memcpy(fog,fog_lut,sizeof fog); memcpy(ports,regs,sizeof ports);
+        auto version=lighting_lut_version;
+        run(true);
+        assert(!memcmp(&expected,&vs,sizeof vs) && !memcmp(lut,lighting_lut,sizeof lut));
+        assert(!memcmp(fog,fog_lut,sizeof fog) && !memcmp(ports,regs,sizeof ports));
+        assert(version==lighting_lut_version);
+    }
+}
+}
+int main() { pica::check_ports(); }
+"""
+    subprocess.run(["g++", "-std=c++20", "-O2", "-Iswitch", "-I"+str(video),
+                    "-x", "c++", "-", "-o", str(exe)], input=ports, text=True, check=True)
+    subprocess.run([exe], check=True)
+    print("640 register upload comparisons passed")
     raster = (Path(tmp) / "raster.cpp").read_text()
     start = raster.index("cur.color_format = (regs[COLOR_FORMAT]")
     end = raster.index("cur.depth_format =",start)

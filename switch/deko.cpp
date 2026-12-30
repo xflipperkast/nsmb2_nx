@@ -2,6 +2,7 @@
 #include "log.h"
 #include "video/color.h"
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -21,7 +22,7 @@ struct Compute {
         }
     }
     dk::UniqueDevice device = dk::DeviceMaker{}.setCbDebug(debug).create();
-    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x300000}
+    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x380000}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code).create();
     dk::UniqueMemBlock commands = dk::MemBlockMaker{device, 0x200000}.create();
     dk::UniqueMemBlock stamps = dk::MemBlockMaker{device, 0x1000}.create();
@@ -38,8 +39,8 @@ struct Compute {
     dk::UniqueMemBlock descriptors = dk::MemBlockMaker{device, 0x440000}
         .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
     dk::Fence complete;
-    dk::Shader decode, sampled;
-    dk::Shader shader, vertex, fragment, unpack, pack;
+    dk::Shader decode, sampled, load16, store16;
+    dk::Shader shader, vertex, litVertex, modelVertex, meshVertex, fragment, unpack, pack;
     std::vector<dk::Shader> programs;
     bool loadPrograms() {
         FILE *file=fopen("romfs:/tev.bin","rb");
@@ -54,7 +55,7 @@ struct Compute {
             std::vector<uint32_t> blob((bytes+3)/4);
             ok=fread(blob.data(),bytes,1,file)==1;
             uint32_t control=blob[2],size=blob[3];
-            if(!ok || control<24 || control>bytes || size>bytes-control || size>code.getSize()-offset) {
+            if(!ok || control<24 || control>bytes || size>bytes-control || size>0x300000-offset) {
                 ok=false; break;
             }
             memcpy(static_cast<char*>(code.getCpuAddr())+offset,
@@ -70,6 +71,11 @@ struct Compute {
                loadShader(sampled,"romfs:/SAMPLERS.dksh",0xe0000) &&
                loadShader(shader,"romfs:/raster.dksh",0) &&
                loadShader(vertex,"romfs:/native.dksh",0x40000) &&
+               loadShader(litVertex,"romfs:/lit.dksh",0x20000) &&
+               loadShader(modelVertex,"romfs:/model.dksh",0x300000) &&
+               loadShader(meshVertex,"romfs:/mesh.dksh",0x320000) &&
+               loadShader(load16,"romfs:/LOAD16.dksh",0x340000) &&
+               loadShader(store16,"romfs:/STORE16.dksh",0x360000) &&
                loadShader(fragment,"romfs:/GRAPHICS.dksh",0x60000) &&
                loadShader(unpack,"romfs:/IMPORT.dksh",0x80000) &&
                loadShader(pack,"romfs:/EXPORT.dksh",0xa0000);
@@ -98,7 +104,7 @@ std::atomic<unsigned> reusedTiles{};
 std::atomic<unsigned> hardwareTris{},computeTris{};
 std::atomic<long long> gpuNs{};
 #include "textures.inc"
-static std::atomic<unsigned> specialized{}, generic{}, compactDraws{};
+static std::atomic<unsigned> meshInputs{}, specialized{}, generic{}, compactDraws{};
 #include "tev.inc"
 static std::atomic<unsigned> mergedPasses{},cleared{},noImport{},zClears{};
 static std::atomic<long long> savedBytes{},setupNs{},drawNs{},packNs{};
@@ -208,7 +214,11 @@ void count_lighting(unsigned hits,unsigned calls) {
     lightCalls+=calls;
 }
 void count_merge(unsigned n) { mergedPasses+=n; }
+static std::atomic<unsigned> monoPasses{},pairs16{},keptColor{},keptDepth{};
+void count_mono() { ++monoPasses; }
 void gpu_profile(FILE *f) {
+    fprintf(f," mono=%u mesh_inputs=%u",monoPasses.exchange(0),meshInputs.exchange(0));
+    fprintf(f," pairs16=%u kept_c=%u kept_z=%u",pairs16.exchange(0),keptColor.exchange(0),keptDepth.exchange(0));
     fprintf(f, " merged=%u clear=%u zclear=%u noimport=%u pre_ms=%.2f draw_ms=%.2f export_ms=%.2f",
             mergedPasses.exchange(0),cleared.exchange(0),zClears.exchange(0),noImport.exchange(0),
             setupNs.exchange(0)/1e6,drawNs.exchange(0)/1e6,packNs.exchange(0)/1e6);
@@ -311,17 +321,46 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     auto start = steady_clock::now();
     // Reserve the usual output offsets even when the initial pixels can
     // be reconstructed with a hardware clear. Do not upload those planes.
+    static const CachedBatch *lastColor=nullptr,*lastDepth=nullptr;
     auto planes=clear_planes(words);
     if(!words[7]) {
         memcpy(p,words.data(),words.size()*sizeof(uint32_t));
         if(cacheable && recent) restore_tiles(*recent,words,records,p);
+        if(cacheable && lastDepth==&hit) lastDepth=nullptr;
+        if(cacheable && lastColor==&hit) lastColor=nullptr;
     }
 
     g.cmd.clear();
     g.cmd.addMemory(g.commands, 0, g.commands.getSize());
     g.cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr());
     if(words[7]) {
-        drawGraphics(g,words,records,planes);
+        // The native color/depth rectangle remains intact in g.images
+        // through a CPU cache hit or compute-only packet. Every graphics
+        // submission replaces its owning references before cache rotation.
+        bool native16=words[4]==pica::FB_RGB565 && words[5]==2 && (!db || words[6]==2);
+        if(native16 && db) for(size_t i=0;i<records.size();i+=4)
+            if(records[i+2] && words[records[i]+16]) { native16=false; break; }
+        unsigned resident=0;
+        if(native16) {
+            ++pairs16;
+            auto sameSize=[&](const CachedBatch *b) {
+                return b && b->input[2]==words[2] && b->input[3]==words[3];
+            };
+            if(!(planes&1) && sameSize(lastColor) && lastColor->color.size()==cb &&
+               !memcmp(lastColor->color.data(),words.data()+words[0],cb)) {
+                ++keptColor;
+                resident|=1;
+            }
+            if(db && !(planes&2) && sameSize(lastDepth) && lastDepth->depth.size()==db &&
+               !memcmp(lastDepth->depth.data(),words.data()+words[1],db)) {
+                ++keptDepth;
+                resident|=2;
+            }
+        }
+        drawGraphics(g,words,records,planes,native16,resident);
+        lastColor=native16 && cacheable ? &hit : nullptr;
+        if(db) lastDepth=lastColor;
+        else if(cacheable && lastDepth==&hit) lastDepth=nullptr;
         hardwareTris+=tris;
     } else {
         g.cmd.bindShaders(DkStageFlag_Compute, {&g.shader});

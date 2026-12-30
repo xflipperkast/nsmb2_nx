@@ -51,10 +51,68 @@ static size_t stage_ranges(const std::vector<uint32_t> &records,size_t start,siz
     return saved;
 }
 
+// The last attribute is an instance constant containing the word address
+// of this draw. Fixed PICA attributes also advance per instance (one draw).
+static void bindModel(dk::CmdBuf &cmd,DkGpuAddr addr,const unsigned *data,
+                      unsigned geometry,unsigned words) {
+    constexpr DkVtxAttribSize sizes[][4]={
+        {DkVtxAttribSize_1x8,DkVtxAttribSize_2x8,DkVtxAttribSize_3x8,DkVtxAttribSize_4x8},
+        {DkVtxAttribSize_1x16,DkVtxAttribSize_2x16,DkVtxAttribSize_3x16,DkVtxAttribSize_4x16},
+        {DkVtxAttribSize_1x32,DkVtxAttribSize_2x32,DkVtxAttribSize_3x32,DkVtxAttribSize_4x32}};
+    constexpr DkVtxAttribType types[]={DkVtxAttribType_Sscaled,DkVtxAttribType_Uscaled,
+                                     DkVtxAttribType_Sscaled,DkVtxAttribType_Float};
+    std::array<DkVtxAttribState,8> attr{};
+    std::array<DkVtxBufferState,8> buffers{};
+    std::array<DkBufExtents,8> ranges{};
+    unsigned base=geometry+388;
+    for(unsigned i=0;i<7;i++) {
+        unsigned offset=data[base+1+2*i],fmt=data[base+2+2*i];
+        unsigned stride=fmt&255,type=(fmt>>8)&3;
+        attr[i].bufferId=i;
+        unsigned size=fmt>>10;
+        // Fetch packed xyz through the native four-lane byte/short formats.
+        // The shader consumes xyz only. Tint may use the implicit alpha.
+        if(size==2 && type<3 && i!=2) size=3;
+        attr[i].size=sizes[type<2 ? 0 : type-1][size];
+        attr[i].type=types[type];
+        attr[i].offset=offset&3;
+        buffers[i]={stride?stride:16u,unsigned(!stride)};
+        unsigned pos=4*base+(offset&~3u);
+        ranges[i]={addr+pos,4*words-pos};
+    }
+    attr[7]={7,0,0,DkVtxAttribSize_1x32,DkVtxAttribType_Uint,0};
+    buffers[7]={4,1};
+    ranges[7]={addr+4*base,4};
+    cmd.bindVtxBuffers(0,ranges);
+    cmd.bindVtxAttribState(attr);
+    cmd.bindVtxBufferState(buffers);
+}
+
+// Offsets are the Vertex semantic indices, in floats. The final stream
+// advances per instance to keep the shared packet address out of each vertex.
+static void bindMesh(dk::CmdBuf &cmd,DkGpuAddr addr,unsigned geometry,unsigned words) {
+    constexpr DkVtxAttribSize sizes[]={DkVtxAttribSize_4x32,DkVtxAttribSize_4x32,
+        DkVtxAttribSize_4x32,DkVtxAttribSize_4x32,DkVtxAttribSize_1x32,
+        DkVtxAttribSize_3x32,DkVtxAttribSize_2x32};
+    constexpr unsigned offsets[]={0,4,8,12,16,18,22};
+    std::array<DkVtxAttribState,8> attr{};
+    for(unsigned i=0;i<7;i++) {
+        attr[i].offset=offsets[i]*4;
+        attr[i].size=sizes[i];
+        attr[i].type=DkVtxAttribType_Float;
+    }
+    attr[7]={1,0,0,DkVtxAttribSize_1x32,DkVtxAttribType_Uint,0};
+    unsigned base=geometry+4;
+    cmd.bindVtxBuffers(0,{DkBufExtents{addr+4*base,4*(words-base)},
+                          DkBufExtents{addr+4*(base-1),4}});
+    cmd.bindVtxAttribState(attr);
+    cmd.bindVtxBufferState({DkVtxBufferState{96,0},DkVtxBufferState{4,1}});
+}
+
 // Render in the PICA surface coordinate system. All uploads, draws and
 // readback conversions are ordered inside a single deko3d command list.
 static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
-                         const std::vector<uint32_t> &records,unsigned planes) {
+                         const std::vector<uint32_t> &records,unsigned planes,bool native16,unsigned resident) {
     auto &cmd=g.cmd;
     unsigned width=w[2],height=w[3];
     dk::Image color,depth;
@@ -65,8 +123,8 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         if(layout.getSize()>0x800000) fatal("oversize render surface");
         img.initialize(layout,g.images,offset);
     };
-    init(color,DkImageFormat_RGBA8_Unorm,0);
-    init(depth,DkImageFormat_Z24S8,0x800000);
+    init(color,native16 ? DkImageFormat_BGR565_Unorm : DkImageFormat_RGBA8_Unorm,0);
+    init(depth,native16 ? DkImageFormat_Z16 : DkImageFormat_Z24S8,0x800000);
     dk::ImageView cv{color},dv{depth};
     DkImageRect rect{0,0,0,width,height,1};
     // A zero pitch asks deko3d for tightly packed rows (pitch is in bytes).
@@ -86,16 +144,17 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         memcpy(packet+a,w.data()+a,(b-a)*4);
     };
     copy(0,w[0]);
-    packet[8]=planes;
-    if(!(planes&1)) copy(w[0],w[1]);
+    unsigned skip=planes|resident;
+    packet[8]=skip;
+    if(!(skip&1)) copy(w[0],w[1]);
     size_t tail=w[1]+size_t(width)*height*w[6]/4;
-    if(w[6] && !(planes&2)) copy(w[1],tail);
+    if(w[6] && !(skip&2)) copy(w[1],tail);
     savedBytes+=stage_ranges(records,tail,w.size(),sampled,needed,copy);
     unsigned fast=0,slow=0,bound=0;
     unsigned slot=0;
-    bool loadColor=!(planes&1),loadDepth=w[6] && !(planes&2);
+    bool loadColor=!(skip&1),loadDepth=w[6] && !(skip&2);
     if(loadColor || loadDepth) {
-        convert(g.unpack);
+        convert(native16 ? g.load16 : g.unpack);
         cmd.barrier(DkBarrier_Primitives,0);
         if(loadColor) cmd.copyBufferToImage(cbuf,cv,rect);
         if(loadDepth) cmd.copyBufferToImage(zbuf,dv,rect);
@@ -130,6 +189,8 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         DkBlendFactor_SrcAlphaSaturate,DkBlendFactor_Zero};
     cmd.bindIdxBuffer(DkIdxFormat_Uint32,g.data.getGpuAddr()+4*w[7]);
     unsigned first=0;
+    unsigned vertexMode=0,cullMode=0;
+    const unsigned *activeViewport=nullptr;
     const unsigned *lastState=nullptr,*lastTextures=nullptr;
     for(size_t i=0;i<records.size();i+=4) {
         if(!records[i+2]) continue;
@@ -155,8 +216,41 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
             slot+=3;
         }
         auto s=w.data()+records[i];
-        unsigned count=(records[i+3]-records[i+2])/(s[12]?54:48)*3;
+        unsigned end=records[i+3];
+        bool model=(end>>31)!=0;
+        unsigned count=model ? (end&0x0fffffffu) : (end-records[i+2])/(s[12]>1?69: s[12]?54:48)*3;
         if(!count) continue;
+        // Padded surfaces are larger than the game's clip viewport.
+        auto viewport=model ? w.data()+w[records[i+2]+2] : nullptr;
+        if(viewport && (!activeViewport || memcmp(activeViewport,viewport,16))) {
+            float vp[4];
+            memcpy(vp,viewport,sizeof vp);
+            cmd.setViewports(0,{DkViewport{vp[2],vp[3],2*vp[0],2*vp[1],0,1}});
+        } else if(!model && activeViewport) {
+            cmd.setViewports(0,{DkViewport{0,0,float(width),float(height),0,1}});
+        }
+        activeViewport=viewport;
+        bool mesh=model && (end&0x40000000u);
+        if(mesh) {
+            bindMesh(cmd,g.data.getGpuAddr(),records[i+2],w.size());
+            meshInputs+=count;
+        } else if(model) bindModel(cmd,g.data.getGpuAddr(),w.data(),records[i+2],w.size());
+        else if(vertexMode>=2) {
+            // Restore valid default attributes and disable the hardware streams.
+            dkCmdBufBindVtxAttribState(cmd,nullptr,0);
+            dkCmdBufBindVtxBufferState(cmd,nullptr,0);
+        }
+        unsigned nextMode=mesh ? 3 : model ? 2 : unsigned(s[12]>1);
+        if(vertexMode!=nextMode) {
+            vertexMode=nextMode;
+            cmd.bindShaders(DkStageFlag_Vertex,{mesh?&g.meshVertex:model?&g.modelVertex:vertexMode?&g.litVertex:&g.vertex});
+        }
+        unsigned nextCull=model ? (end>>28)&3 : 0;
+        if(cullMode!=nextCull) {
+            cullMode=nextCull;
+            auto face=cullMode==1 ? DkFace_Back : cullMode==2 ? DkFace_Front : DkFace_None;
+            cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(face));
+        }
         // Reuse only the fixed-function state. Each primitive still
         // selects its own shader constants, texture coordinates and flags.
         auto prev=lastState;
@@ -203,5 +297,5 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
     cmd.copyImageToBuffer(cv,rect,cbuf);
     if(w[6]) cmd.copyImageToBuffer(dv,rect,zbuf);
     cmd.barrier(DkBarrier_Primitives,0);
-    convert(g.pack);
+    convert(native16 ? g.store16 : g.pack);
 }

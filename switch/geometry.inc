@@ -3,7 +3,9 @@
 // Index topology, clipping, lighting and textures are applied after reuse.
 struct MeshEntry {
     std::vector<uint8_t> key;
-    std::vector<Vertex> vertices;
+    // A draw keeps the output alive through packet assembly, even on
+    // wraparound of the existing mesh slots.
+    std::shared_ptr<std::vector<Vertex>> vertices;
     std::vector<uint8_t> clip;
     uint32_t hash=0;
     Vec4 values[96];
@@ -89,12 +91,13 @@ static MeshEntry *match_mesh(const VertexLoader &loader,const OutputMap &map,
     }
     while(live==256 || total+indices.size()>131072) {
         auto &old=slots[(head-live)&255];
-        total-=old.vertices.size();
-        if(old.vertices.capacity()>1024 || old.key.capacity()>65536) old=MeshEntry{};
+        total-=old.vertices->size();
+        if(old.vertices->capacity()>1024 || old.key.capacity()>65536) old=MeshEntry{};
         --live;
     }
     auto &mesh=slots[head++&255];
-    mesh.vertices.clear();
+    if(!mesh.vertices || !mesh.vertices.unique()) mesh.vertices=std::make_shared<std::vector<Vertex>>();
+    else mesh.vertices->clear();
     mesh.hash=hash;
     mesh.key.swap(key);
     total+=indices.size();

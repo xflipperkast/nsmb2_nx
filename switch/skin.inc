@@ -159,6 +159,9 @@ Native prepare_skin(Native original,const ShaderSetup &s,uint8_t *reads) {
     const auto *c=s.f;
     constexpr Vec4 constants={{0,1,2,3}};
     if(memcmp(c+93,&constants,sizeof constants) || c[7][1]==0 || c[7][2]!=0) return original;
+    // The GPU path only needs the specialization check, not a CPU
+    // transpose of the palette and camera matrices.
+    if(!reads) return fast;
     // Include every guard and every matrix consumed by the selected path.
     memset(reads,1,9);
     memset(reads+10,1,3);

@@ -1,6 +1,6 @@
 # Experimental Switch build
 
-The European release (CTR-P-ABEP) runs as a native AArch64 homebrew application. Clockwork translates the game's ARM and Thumb code to C ahead of time. Its runtime handles 3DS services and graphics commands. This build is still too slow for normal play.
+The European release (CTR-P-ABEP) runs as a native AArch64 homebrew application. Clockwork translates the game's ARM and Thumb code to C ahead of time. Its runtime handles 3DS services and graphics commands. The current build averages about 55 top-screen updates per second on the stationary 1-1 map and 47 in the tested part of 1-1.
 
 ## Install and run
 
@@ -32,7 +32,7 @@ The build checks the code image hash, compiles the vertex, fragment and compute 
 
 `native_shader.py` reads the DVLB libraries in the local executable and CXI. It resolves shader calls, branch targets, and return addresses ahead of time. The generator decodes arithmetic operands, source swizzles and destination masks ahead of time. It emits named scalar temporaries so the AArch64 compiler can remove dead components and keep intermediate values in registers. A masked instruction reads all operands before writing its destination, including when a source and destination overlap. Dot products keep their original order with contraction disabled. The 12 libraries in the European release supply 22 entry points. The resulting C++ stays in the build directory.
 
-At draw time the backend checks the uploaded instructions, swizzle table and entry point. A match runs native AArch64 code with the current uniforms. Other programs use the NEON interpreter and vertex cache. Both paths run on the CPU. Native batches on a cache miss with 256 or more unique vertices and either indexed input or at least 512 references use the calling thread and two workers. The workers read the latched uniforms and write disjoint output slices. Assembly starts after all slices complete. The guest shuts down before the worker threads are joined.
+At draw time the backend checks the uploaded instructions, swizzle table and entry point. Eligible indexed model draws run on the GPU. Remaining matches run native AArch64 code with the current uniforms. Other programs use the NEON interpreter and vertex cache. Native batches on a cache miss with 256 or more unique vertices and either indexed input or at least 512 references use the calling thread and two workers. The workers read the latched uniforms and write disjoint output slices. Assembly starts after all slices complete. The guest shuts down before the worker threads are joined.
 
 Run the following checks from the repository root in Ubuntu with g++ installed.
 
@@ -51,13 +51,13 @@ The optional test `python3 switch/test_tev.py` requires ModernGL and an OpenGL 4
 
 ## Renderer and measurements
 
-The Switch backend groups consecutive draws with compatible targets. For color surfaces up to 1024×1024 and batches of up to 1024 draws, it uses deko3d's graphics pipeline. The CPU runs the compiled PICA programs, tests the clip planes and prepares lighting. For fully inside triangles on the native path the native vertex shader performs perspective division, viewport and depth transforms, subpixel rounding and varying setup. Partially clipped primitives retain the CPU projection path. Oversized packets can reconstruct CPU triangles from the queued clip-space data. The GPU fetches vertex data, rasterizes triangles, interpolates attributes, shades fragments and handles depth, stencil and blending. A compute shader decodes the game's tiled textures into a 64 MiB pool of pitch-linear RGBA8 images. Native deko3d samplers handle filtering, borders and wrap modes. A lookup uses sampled words as a hint and checks the full source bytes, dimensions and format before reusing a texture. If a batch exceeds the pool or has unsupported dimensions, the fragment shader samples the original storage buffer for that batch. Hardware filtering can round colors slightly differently from the software sampler.
+The Switch backend groups consecutive draws with compatible targets. For color surfaces up to 1024×1024 and batches of up to 1024 draws, it uses deko3d's graphics pipeline. The CPU runs the remaining compiled PICA programs and tests clip planes for draws outside the indexed model path. A separate deko3d vertex shader evaluates supported lighting modes. For fully inside triangles on the native path the native vertex shader performs perspective division, viewport and depth transforms, subpixel rounding and varying setup. Partially clipped primitives retain the CPU projection path. Oversized packets can reconstruct CPU triangles from the queued clip-space data. The GPU fetches vertex data, rasterizes triangles, interpolates attributes, shades fragments and handles depth, stencil and blending. A compute shader decodes the game's tiled textures into a 64 MiB pool of pitch-linear RGBA8 images. Native deko3d samplers handle filtering, borders and wrap modes. A lookup uses sampled words as a hint and checks the full source bytes, dimensions and format before reusing a texture. If a batch exceeds the pool or has unsupported dimensions, the fragment shader samples the original storage buffer for that batch. Hardware filtering can round colors slightly differently from the software sampler.
 
-The CPU computes a clip mask once per vertex of each primitive. Hardware packets use 53 words per lit triangle and 47 per unlit triangle, plus four index and coordinate words. The draw stores a single viewport shared by all projected triangles. Only the compute path builds edge equations. A 128-entry cache compares the reciprocal W, normal quaternion and view vector bit-for-bit before reusing a lighting result. Its validity bits reset at each draw so a new light or LUT state cannot reuse an old result. The renderer swaps submitted packet storage into the batch cache once the GPU has its own copy.
+For CPU-transformed batches, the CPU computes a clip mask once per vertex. Hardware packets use 69 words per GPU-lit triangle, 54 for CPU-lit triangles and 48 for unlit triangles, plus three indices each. The draw stores a single viewport shared by all projected triangles. Only the compute path builds edge equations. For CPU lighting, a 128-entry cache compares the reciprocal W, normal quaternion and view vector bit-for-bit before reusing a lighting result. Its validity bits reset at each draw so a new light or LUT state cannot reuse an old result. The renderer swaps submitted packet storage into the batch cache once the GPU has its own copy.
 
 The renderer normalizes the render-target IDs for RGB565 and RGB5A1 before transferring to the LCD. This fixes the purple cast on the top screen. The host regression test checks all five color formats.
 
-Compute passes import and export guest surfaces using native RGBA8 and Z24S8 targets. Uniform planes use hardware clears after a complete byte comparison. The renderer skips import when every attached plane is uniform. A depth attachment can stay bound through color-only overlays, with depth and stencil disabled for those draws. A batch that starts with depth keeps its original attachment boundaries for static pass reuse. The renderer submits a fence and lets the CPU continue after a draw. It resolves pending color and depth writes on overlapping surface or texture reads, before reusing the packet buffer, on software fallback, or at command-list completion before signaling P3D. Only one packet can be in flight. Data still returns to guest memory at these boundaries. The backend can reuse a byte-identical batch. Larger batches and depth-only draws use the 8×8 compute rasterizer with tile caching. Unsupported states can fall back to CPU rasterization.
+The general conversion path uses RGBA8 and Z24S8. The 16-bit path is described below. Uniform planes use hardware clears after a complete byte comparison. The renderer skips import when every attached plane is uniform. A depth attachment can stay bound through color-only overlays, with depth and stencil disabled for those draws. An incompatible depth attachment starts another batch. The renderer submits a fence and lets the CPU continue after a draw. It resolves pending color and depth writes on overlapping surface or texture reads, before reusing the packet buffer, on software fallback, or at command-list completion before signaling P3D. Only one packet can be in flight. Data still returns to guest memory at these boundaries. The backend can reuse a byte-identical batch. Larger batches and depth-only draws use the 8×8 compute rasterizer with tile caching. Unsupported states can fall back to CPU rasterization.
 
 The application appends five-second samples to `sdmc:/switch/nsmb2_nx/fps.log`. Top flips count changes in the upper LCD buffer address. They measure game updates independently of display refresh and can miss in-place updates. The triangle counters cover rasterization only. Timings overlap, including vertex processing within command processing.
 
@@ -242,5 +242,125 @@ On sparse updates, the texture decoder now requests only the changed Morton tile
 | Start of 1-1 | 45 to 49 | 42 to 46 | 26.79 | 36.51 | 13.03 | 2.93 |
 
 At the castle, GPU processing including import and export fell from 18.02 to 7.59 ms. The upload timer fell from 5.01 to 4.78 ms. CPU vertex time rose from 4.13 to 4.54 ms. Ground vertex time remained high at 21.60 ms. These are brief scene measurements, not sustained full-level results. The packaged NRO matched the hardware download. A second build produced the same ELF with 12 differing bytes in the compiled tev.bin bundle.
+
+## Native model vertex processing
+
+The hand-written translation in switch/skin.inc follows the program counters in build/decompiled/model.pseudo. Regenerate that listing with py switch/decompile_model.py. The generator verifies the local instruction and operand tables. Entry 427 handles two texture coordinates and entry 433 handles one. The selected modes transform position and normal with one rigid bone or two to three weighted bones, correct the stereo offset, project into clip space and generate a lighting quaternion.
+
+Each draw prepares matrix columns once before dispatch. The Switch build emits four-lane ARM NEON arithmetic for the transforms with multiply-add contraction disabled. Unsupported modes and invalid palette indices retain the generated shader. The skin counter measures vertices submitted to eligible batches, including any per-vertex retries.
+
+switch/vertex_feed.inc reads common packed model fields at fixed widths. switch/model_output.inc validates the semantic layout once and writes matching output groups directly into Vertex. Other layouts keep the general mapping loop. The host tests compare all 16 input formats and eight direct output layouts, plus 90,112 shader comparisons across 22 programs. Of those comparisons, 911 selected the model kernel.
+
+The first hardware test with only the model translation averaged 21.90 ms of ground vertex work (fps-skin.log samples 40 through 43). The table compares fps-range.log with fps-packed.log after adding the input and output changes. Times are milliseconds per upper-screen update. Each sample covers approximately five seconds. Title animation and scene transitions vary between runs.
+
+| Scene | Previous samples | New samples | Previous updates/s | New updates/s | Previous CPU vertex ms | New CPU vertex ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 30.77 | 31.45 | 7.23 | 6.09 |
+| Ground sequence | 22 to 25 | 22 to 25 | 23.14 | 23.79 | 21.60 | 20.43 |
+| Stationary map | 32 to 35 | 32 to 35 | 23.14 | 23.00 | 13.89 | 13.75 |
+| Start of 1-1 | 42 to 46 | 42 to 43 | 36.51 | 36.10 | 4.54 | 4.78 |
+
+Only two full castle samples were available before movement began. Subsequent gameplay samples 44 and 45 ran at 25.80 and 30.79 updates/s.
+
+Ground shading fell from 11.69 to 10.54 ms while the GPU stayed at 2.45 ms. The two runs processed about 25,350 native vertices and 45,400 triangle corners per update. The 20.43 ms vertex stage alone exceeds the 16.67 ms frame budget. On the map, CPU vertex work decreased slightly while the raster timer rose from 23.73 to 24.03 ms. GPU and CPU timings overlap.
+
+The console download matched the packaged NRO by SHA-256. A second build produced an identical ELF. The NROs differed by 12 bytes with differences in the compiled tev.bin bundle.
+
+## Native deko3d vertex lighting
+
+The MODEL_LIGHTS variant of switch/native.vert consumes quaternion and view inputs for each indexed vertex. switch/gpu_lighting.cpp packs light parameters and active lookup tables once per draw. Lighting includes diffuse, specular, reflection, highlight clamping and Fresnel alpha. Shadows, bump maps, distance attenuation, active spot attenuation and unsupported lookup inputs keep the CPU path. The earlier combined shader failed during startup on the console. The tested build binds separate vertex programs for GPU lighting and ordinary draws.
+
+Compare dist/diagnostics/fps-packed.log with fps-split.log. These are brief upper-screen measurements, with only one full sample at the start of 1-1 before movement. The light_total field counts CPU lighting lookups. It fell to zero in these samples. CPU skinning, model transforms, triangle assembly and clipping remain.
+
+| Scene | Previous samples | New samples | Previous updates/s | New updates/s | Previous raster ms | New raster ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 31.45 | 32.37 | 20.60 | 18.74 |
+| Ground sequence | 22 to 25 | 25 to 28 | 23.79 | 24.80 | 15.41 | 13.67 |
+| Stationary map | 32 to 35 | 34 to 37 | 23.00 | 24.79 | 24.03 | 21.18 |
+| Start of 1-1 | 42 to 43 | 44 | 36.10 | 36.00 | 20.21 | 19.96 |
+
+Ground GPU time increased from 2.45 to 2.59 ms. The CPU vertex stage still took 20.57 ms. A second build produced the same ELF with 13 differing bytes across lit.dksh and tev.bin. The installed NRO matched the distributed file.
+
+Run make -f switch/Makefile test-light-packets, then python switch/test_lighting.py with ModernGL and a desktop OpenGL 4.3 context. The test compares the actual GLSL outputs against Clockwork for 256 randomized light states and both clip-space and perspective-scaled inputs. All 12,288 host channels matched exactly. The test permits a one-step rounding difference on other drivers.
+
+## Indexed models on deko3d
+
+The four validated rigid and smooth modes for entry points 427 and 433 use a dedicated GPU vertex program. The CPU checks the program identity, output layout, bone indices and primitive boundaries. It still builds an index list, snapshots vertex data and evaluates a final vertex for the frontend's perspective classification. Strips and fans also keep two CPU vertices for continuation. Small draws, unusual layouts, incomplete primitives and incompatible states retain their earlier paths.
+
+- switch/submit_model.inc builds the indexed draw and snapshots the original packed streams. Sparse draws gather only referenced records. Interleaved attributes share storage.
+- switch/indexed_model.h validates bone indices, clears unused palette slots and preserves stereo registers. Unused rows previously made identical draws look different to the existing packet comparison. No new cache is required.
+- switch/graphics.inc binds seven vertex fields and the per-instance draw address. The model viewport follows the game viewport independently of padded target dimensions. Other draws restore the ordinary full-target viewport and disable the vertex streams.
+- switch/native.vert performs bone weighting, world and camera transforms, stereo adjustment, projection, UV transforms, tint and lighting. It supplies homogeneous coordinates for hardware clipping and uses the existing fragment depth convention. GPU clipping and rounding can differ from the CPU path at polygon edges.
+- switch/tiles.inc preserves ordering with ordinary draws. Packet overflow, unsupported lighting or submission failure can reconstruct the CPU triangles from the snapshot.
+
+In this earlier build the models counter measured unique input vertices in submitted model draws, including repeated packets. It does not measure physical GPU invocations. The candidates counter counts vertices before the output and buffer checks. The native counter covers CPU shaders. Submitted triangle counts include faces that the hardware subsequently culls.
+
+### Switch measurements for the indexed path
+
+Compare dist/diagnostics/fps-split.log with fps-palette.log. Each sample covers approximately five seconds. Rates are top-screen updates per second. CPU and GPU timers can overlap.
+
+| Scene | Previous samples | New samples | Previous rate | New rate | CPU vertex ms before / after | GPU ms before / after |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 32.37 | 32.30 | 6.95 / 6.37 | 5.72 / 5.70 |
+| Ground sequence | 25 to 28 | 20 to 21 | 24.80 | 40.97 | 20.57 / 6.40 | 2.59 / 4.35 |
+| World 1 map | 34 to 37 | 48 to 50 | 24.79 | 25.85 | 13.41 / 9.49 | 9.48 / 11.12 |
+
+The title samples did not use this shader. The map samples cover the 1-1 node and the older samples cover the nearby castle. Treat the map comparison as approximate. The ground sequence used about 24,600 indexed vertices per update. The two full samples ended before the scene transition. Movement in 1-1 varied from 26.96 to 34.80 updates/s in samples 31 through 33. At the start of the level, movement began before a matched stationary measurement could be collected.
+
+An early direct-input build exited in the intro. The tested build uses four-lane loads for packed three-component position, normal, UV, bone and weight fields, pads the end of the stream and resets the deko3d vertex input state between paths. It completed the intro, map and entry to 1-1. The console download matched the distributed NRO. A second build produced the same ELF. The NROs differed by 18 bytes across lit.dksh, model.dksh and tev.bin.
+
+### Indexed path tests
+
+Run these commands from the repository root with a desktop OpenGL 4.3 context and ModernGL for the Python shader test.
+
+```sh
+make -f switch/Makefile OUT=~/build/nsmb2-native test-shaders test-packets
+~/build/nsmb2-native/test-shaders build/model_packets.bin
+python3 switch/test_indexed.py
+```
+
+The packet tests exercise mixed draws, replay, interleaved attributes, sparse input, aliasing of stereo and bone registers and invalid indices. Transform feedback compared 745 finite vertices with absolute W of at least one across four shader modes against the interpreter. This check covers position, depth inputs, tint and UVs. Lighting has its own comparison above.
+
+## Single-view world map and native 16-bit surfaces
+
+The EU game sends two top-screen command lists, with a display transfer after each, followed by a bottom-screen list. The Switch display reads only the left top image. A temporary trace in the 1-1 map view showed 8,422 triangles in each top scene, 72 in each overlay and 185 on the bottom screen. One overlay sometimes hit the existing exact packet comparison.
+
+- `mono.h` recognizes the game's rotating LCD pairs. It requires a previously completed pair with the same command-list spacing. PICA still processes the second list's register writes and jumps. The renderer omits draws to the known 256 ? 416 top target for the second eye and mirrors the left LCD image into the unused right buffer. This is a game-specific monoscopic path. A different layout needs separate validation.
+- `tiles.inc` keeps compatible overlays in the scene pass even when the first draw has depth attached. Color-only draws disable depth and stencil. A sampled target or incompatible attachment still splits the pass. The fence still completes before the command-list completion interrupt.
+- `surface.comp` moves adjacent RGB565 and D16 pixels in pairs. Each warp handles one 8 ? 8 tile. The hardware targets use BGR565 and Z16 for the corresponding guest bit layout. A plane stays resident only when its dimensions and every input byte match the last native output. The renderer still exports the result to guest memory. Other formats and stencil draws use the earlier conversion path. Blending and depth comparisons can round differently at 16-bit precision.
+- `submit_model.inc` submits dense input ranges directly after checking index extrema and palette validity. Sparse draws retain the gather path. For other eligible meshes, deko3d fetches indexed 96-byte vertex shader outputs and handles clipping, culling, lighting and viewport projection. The packet holds the original shaded data alive through submission. Triangles crossing the eye plane retain CPU clipping. The models counter now includes the entire submitted span for dense draws. The mesh_inputs counter counts indices.
+- `command_burst.inc` handles repeated full-width writes to the shader, uniform, lighting and fog data ports. Masked writes and other register sequences still use the ordinary register handler.
+
+### Switch measurements
+
+Rates count top LCD changes per second. Samples are numbered from one in `dist/diagnostics/fps-*.log`. The two map runs used the 1-1 node with different life and coin counts. The camera movement and gameplay samples cover different views, so they have no paired baseline.
+
+| Scene | Previous rate | Current rate | Palette samples | Direct samples |
+| --- | ---: | ---: | --- | --- |
+| Title | 32.30 | 56.16 | 8?10 | 6?8 |
+| Crowded intro on the ground | 40.97 | 59.00 | 20?21 | 16?18 |
+| Stationary map, 1-1 | 25.85 | 54.67 | 48?50 | 42?51 |
+| Panning across the map | | 45.90 | | 31?32 |
+| Playing 1-1 | | 47.38 | | 35?39 |
+
+The intermediate mono build averaged 44.26 on the map in samples 40?55. The 16-bit surface and indexed mesh build averaged 49.66 in samples 26?30 of fps-surface.log. The direct build measured 54.87 in samples 25?28 before entering the level and 54.67 across 50 seconds after returning.
+
+| Stationary map, per top update | Palette | Direct |
+| --- | ---: | ---: |
+| GPU submissions | 3.99 | 2.01 |
+| CPU commands including vertex work, ms | 14.01 | 6.70 |
+| CPU vertex work, ms | 9.49 | 4.06 |
+| CPU raster work including waits, ms | 23.49 | 10.17 |
+| Fence wait, ms | 12.17 | 4.51 |
+| Prepare and upload, ms | 3.71 | 2.51 |
+| Readback, ms | 1.06 | 0.53 |
+| GPU setup, ms | 2.21 | 0.02 |
+| GPU draw, ms | 6.50 | 3.53 |
+| GPU export, ms | 2.42 | 0.54 |
+| GPU total, ms | 11.12 | 4.09 |
+
+Timing categories overlap. During map movement, CPU vertex work rose to 7.15 ms, including 3.30 ms shading, while the GPU averaged 3.87 ms. The stationary view spent 0.06 ms shading. Further improvements during camera motion need to address the remaining CPU vertex programs. The build still misses the 16.67 ms frame budget.
+
+Run the indexed path tests above, `python3 switch/test_tiles.py`, and `python switch/test_surface.py` with ModernGL for the latter. The host checks include 640 register comparisons against the runtime, 30 surface load/store combinations and 2,980 indexed mesh outputs. The two build directories produced identical ELF files. The packaged NROs differed by 21 bytes across mesh.dksh, model.dksh and tev.bin. The tested console copy and `dist/switch/nsmb2_nx/nsmb2.nro` matched byte for byte.
 
 Audio output is muted. Multiplayer is unsupported. Lighting is approximate and some transitions may show banding. Setup prompts repeated on restart and the file menu showed no saved 1-1 clear. Do not rely on progress persisting after exiting.

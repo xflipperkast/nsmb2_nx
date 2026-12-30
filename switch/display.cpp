@@ -37,7 +37,7 @@ std::atomic<unsigned> flips{};
 extern "C" void nx_flip() { ++flips; }
 extern "C" unsigned deko_count(bool);
 void gpu_profile(FILE *);
-namespace pica { extern std::atomic<unsigned> native_vertices, other_vertices, reused_vertices, mesh_misses, small_vertices, skin_vertices; extern std::atomic<int64_t> lookup_ns,shade_ns; }
+namespace pica { extern std::atomic<unsigned> dense_indices,native_vertices, other_vertices, reused_vertices, mesh_misses, small_vertices, skin_vertices, model_vertices, model_candidates; extern std::atomic<int64_t> lookup_ns,shade_ns; }
 extern "C" void record_fps() {
     using namespace std::chrono;
     static auto start = steady_clock::now();
@@ -49,6 +49,8 @@ extern "C" void record_fps() {
     if (FILE *f = fopen("sdmc:/switch/nsmb2_nx/fps.log", "a")) {
         fprintf(f, "%.2f top flips/s over %.2fs, %u GPU tris, %u CPU tris", frames / seconds, seconds, deko_count(true), deko_count(false));
         gpu_profile(f);
+        fprintf(f, " dense_indices=%u setup_ms=%.1f",pica::dense_indices.exchange(0),pica::time_setup.exchange(0)/1e6);
+        fprintf(f, " models=%u candidates=%u",pica::model_vertices.exchange(0),pica::model_candidates.exchange(0));
         fprintf(f, " skin=%u lookup_ms=%.1f shade_ms=%.1f",pica::skin_vertices.exchange(0),pica::lookup_ns.exchange(0)/1e6,pica::shade_ns.exchange(0)/1e6);
         fprintf(f, " mesh_miss=%u small=%u",pica::mesh_misses.exchange(0),pica::small_vertices.exchange(0));
         fprintf(f, " vertex_reuse=%u native=%u fallback=%u", pica::reused_vertices.exchange(0), pica::native_vertices.exchange(0), pica::other_vertices.exchange(0));

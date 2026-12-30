@@ -41,6 +41,9 @@ $(OUT)/kernel/kernel.cpp $(OUT)/kernel/svc.cpp &: switch/prepare_kernel.py $(RT)
 	python3 $< $(RT)/src/kernel $(OUT)/kernel
 $(OUT)/kernel/%.o: $(OUT)/kernel/%.cpp switch/lifetime.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(OUT)/video/lighting.o: switch/gpu_lighting.cpp $(RT)/src/video/lighting.cpp
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OUT)/%.o: $(RT)/src/%.cpp
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -58,6 +61,15 @@ $(OUT)/native.cpp: $(RT)/src/video/shader.cpp switch/native_shader.py extracted/
 	python3 switch/native_shader.py $< $@ extracted/nsmb2-eur/code.bin extracted/NSMB2-EUR.cxi
 $(OUT)/native.o: $(OUT)/native.cpp switch/skin.inc
 	$(CXX) $(CXXFLAGS) -O3 -fno-math-errno -I$(RT)/src/video -c $< -o $@
+.PHONY: test-packets
+test-packets: $(OUT)/raster.cpp
+	g++ -O2 -std=c++20 -ffunction-sections -fdata-sections -Wl,--gc-sections -Iswitch -I$(OUT) -I$(RT)/src -I$(RT)/src/video -I$(RT)/include switch/test_packets.cpp -o $(OUT)/test-packets
+	$(OUT)/test-packets
+.PHONY: test-light-packets
+test-light-packets: | $(OUT)
+	mkdir -p build
+	g++ -O2 -std=c++20 -ffunction-sections -fdata-sections -Wl,--gc-sections -Wno-subobject-linkage -I$(RT)/src -I$(RT)/include switch/test_lighting.cpp -o $(OUT)/test-lighting
+	$(OUT)/test-lighting > build/light_packets.bin
 .PHONY: test-shaders
 test-shaders: $(OUT)/native.cpp
 	g++ -O2 -ffp-contract=off -fno-math-errno -std=c++20 -Iswitch -I$(OUT) -I$(RT)/src -I$(RT)/src/video switch/test_shader.cpp $(RT)/src/video/shader.cpp -o $(OUT)/test-shaders
@@ -71,6 +83,18 @@ $(OUT)/romfs/code.bin: extracted/nsmb2-eur/code.bin
 $(OUT)/romfs/raster.dksh: switch/raster.comp
 	mkdir -p $(@D)
 	$(TOOLS)/uam -s comp -o $@ $<
+$(OUT)/romfs/mesh.dksh: switch/native.vert
+	mkdir -p $(@D)
+	sed '1a #define MODEL_LIGHTS 1\n#define SHADED_MESH 1' $< > $(OUT)/mesh.vert
+	$(TOOLS)/uam -s vert -o $@ $(OUT)/mesh.vert
+$(OUT)/romfs/model.dksh: switch/native.vert
+	mkdir -p $(@D)
+	sed '1a #define MODEL_LIGHTS 1\n#define INDEXED_MODEL 1' $< > $(OUT)/model.vert
+	$(TOOLS)/uam -s vert -o $@ $(OUT)/model.vert
+$(OUT)/romfs/lit.dksh: switch/native.vert
+	mkdir -p $(@D)
+	sed '1a #define MODEL_LIGHTS' $< > $(OUT)/lit.vert
+	$(TOOLS)/uam -s vert -o $@ $(OUT)/lit.vert
 $(OUT)/romfs/native.dksh: switch/native.vert
 	mkdir -p $(@D)
 	$(TOOLS)/uam -s vert -o $@ $<
@@ -80,13 +104,17 @@ $(OUT)/SAMPLERS.glsl $(OUT)/tev.inc $(OUT)/romfs/tev.bin &: switch/raster.comp s
 $(OUT)/romfs/SAMPLERS.dksh: $(OUT)/SAMPLERS.glsl
 	mkdir -p $(@D)
 	$(TOOLS)/uam -s frag -o $@ $<
+$(OUT)/romfs/LOAD16.dksh $(OUT)/romfs/STORE16.dksh: $(OUT)/romfs/%.dksh: switch/surface.comp
+	mkdir -p $(@D)
+	sed '1a #define $*' $< > $(OUT)/$*.glsl
+	$(TOOLS)/uam -s comp -o $@ $(OUT)/$*.glsl
 $(OUT)/romfs/DECODE.dksh $(OUT)/romfs/GRAPHICS.dksh $(OUT)/romfs/IMPORT.dksh $(OUT)/romfs/EXPORT.dksh: $(OUT)/romfs/%.dksh: switch/raster.comp
 	mkdir -p $(@D)
 	sed '1a #define $*' $< > $(OUT)/$*.glsl
 	$(TOOLS)/uam -s $(if $(filter GRAPHICS SAMPLERS,$*),frag,comp) -o $@ $(OUT)/$*.glsl
 $(OUT)/switch/deko.o: CXXFLAGS += -I$(OUT)
 $(OUT)/switch/deko.o: switch/graphics.inc switch/textures.inc $(OUT)/tev.inc
-$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh SAMPLERS.dksh tev.bin DECODE.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh)
+$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh lit.dksh model.dksh mesh.dksh SAMPLERS.dksh tev.bin DECODE.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh LOAD16.dksh STORE16.dksh)
 	$(TOOLS)/nacptool --create 'NSMB2 deko3d' 'nsmb2_nx' '0.2' $(OUT)/app.nacp
 	$(TOOLS)/elf2nro $< $@ --nacp=$(OUT)/app.nacp --romfsdir=$(OUT)/romfs
 media: $(MEDIA)
@@ -95,12 +123,12 @@ $(OUT)/raster.cpp $(OUT)/gsp.cpp $(OUT)/pica.cpp $(OUT)/transfer.cpp &: switch/p
 $(OUT)/video/transfer.o: $(OUT)/transfer.cpp switch/transfer.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
-$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc switch/vertex_feed.inc switch/model_output.inc switch/geometry.inc
+$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc switch/vertex_feed.inc switch/indexed_model.h switch/model_output.inc switch/geometry.inc switch/submit_model.inc switch/command_burst.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
-$(OUT)/raster.o: $(OUT)/raster.cpp switch/tiles.inc
+$(OUT)/raster.o: $(OUT)/raster.cpp switch/tiles.inc switch/indexed_model.h switch/model_output.inc
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
-$(OUT)/hle/gsp.o: $(OUT)/gsp.cpp
+$(OUT)/hle/gsp.o: $(OUT)/gsp.cpp switch/mono.h
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -I$(RT)/src/hle -c $< -o $@
 $(OUT)/video/shader.o: $(RT)/src/video/shader.cpp switch/prepare_shader.py

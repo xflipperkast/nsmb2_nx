@@ -1,5 +1,6 @@
 // Compare every generated program against the unmodified Clockwork interpreter.
-#include "internal.h"
+#include "indexed_model.h"
+#include <bit>
 #include <random>
 #include <cmath>
 #include <cstdio>
@@ -8,7 +9,45 @@ namespace pica {
 using Native = void (*)(const ShaderSetup&, const Vec4*, Vec4*, uint8_t*);
 Native find_native(const ShaderSetup &, uint32_t);
 Native prepare_skin(Native,const ShaderSetup &,uint8_t *);
-#include "model_output.inc"
+static FILE *packets;
+static void check_packet(const ShaderSetup &s,const Vec4 *in,const Vec4 *ref,Native fn) {
+    IndexedModel model;
+    model.mode=s.b;
+    model.program=fn;
+    model.output.second=(s.b&0x400)!=0;
+    model.output.texW=true;
+    memcpy(model.constants,s.f,sizeof s.f);
+    ModelField fields[7];
+    for(unsigned i=0;i<7;i++) fields[i]={reinterpret_cast<const uint8_t*>(in+model.reg(i)),0,3,4};
+    if(!model.capture(fields,0,1)) abort();
+    model.indices={0};
+    if(!model.preparePalette({0},0,false)) {
+        if(in[7][0]!=21) abort();
+        return;
+    }
+    Vertex expected;
+    model.output.write(expected,ref);
+    auto replay=model.replay();
+    for(unsigned i=0;i<24;i++) {
+        float a=expected.a[i],b=replay[0].a[i];
+        if(a!=b && !(std::isnan(a) && std::isnan(b))) abort();
+    }
+    if(!packets || !std::isfinite(expected.a[3]) || fabsf(expected.a[3])<1) return;
+    uint32_t data[512]{};
+    data[2]=240; data[3]=400;
+    data[32]=1;
+    data[96]=32; data[97]=48; data[98]=16; data[99]=s.b;
+    data[16]=std::bit_cast<uint32_t>(120.f); data[17]=std::bit_cast<uint32_t>(200.f);
+    data[20]=std::bit_cast<uint32_t>(1.f);
+    memcpy(data+100,model.constants,sizeof model.constants);
+    for(unsigned i=0;i<7;i++) {
+        Vec4 value=model.read(i,0);
+        memcpy(data+96+IndexedModel::header+4*i,&value,16);
+    }
+    fwrite(data,sizeof data,1,packets);
+    fwrite(&expected,sizeof expected,1,packets);
+}
+
 static void check_model_output() {
     Vec4 out[16]{};
     for(unsigned i=0;i<24;i++) out[i/4][i%4]=(int(i)-14)*0.4f;
@@ -81,6 +120,7 @@ void check(const uint32_t (&code)[N], const uint32_t (&desc)[M], uint32_t entry)
         run_shader(s,entry,in,ref);
         uint8_t reads[96]{};
         auto fast=prepare_skin(fn,s,reads);
+        if(fast!=fn) check_packet(s,in,ref,fn);
         skinned+=fast!=fn;
         fn=fast;
         fn(s,in,actual,reads);
@@ -130,7 +170,8 @@ static void check_retry() {
     if(retries!=2) abort();
 }
 }
-int main() {
+int main(int argc,char **argv) {
+    if(argc==2 && !(pica::packets=fopen(argv[1],"wb"))) return 1;
     pica::check_model_output();
     pica::check_retry();
     if(pica::mul(0.f,-INFINITY)!=0 || pica::mul(INFINITY,0.f)!=0 ||
