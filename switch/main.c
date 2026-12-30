@@ -73,6 +73,11 @@ static void boot(void) {
     start_guest();
 }
 
+void nx_stop_vertices(void);
+void nx_vertex_core(int lane) {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, lane, 1ULL << lane);
+}
+
 void nx_timer_core(void) {
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1ULL << 2);
 }
@@ -128,6 +133,7 @@ int main(void) {
         } else svcSleepThread(2000000);
     }
     stop_guest();
+    nx_stop_vertices();
     deko_stop();
     free(recomp_mem);
     if (video) framebufferClose(&fb);

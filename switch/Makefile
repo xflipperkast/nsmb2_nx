@@ -74,12 +74,19 @@ $(OUT)/romfs/raster.dksh: switch/raster.comp
 $(OUT)/romfs/native.dksh: switch/native.vert
 	mkdir -p $(@D)
 	$(TOOLS)/uam -s vert -o $@ $<
-$(OUT)/romfs/GRAPHICS.dksh $(OUT)/romfs/IMPORT.dksh $(OUT)/romfs/EXPORT.dksh: $(OUT)/romfs/%.dksh: switch/raster.comp
+$(OUT)/SAMPLERS.glsl $(OUT)/tev.inc $(OUT)/romfs/tev.bin &: switch/raster.comp switch/compile_tev.py switch/tev.txt | $(OUT)
+	mkdir -p $(OUT)/romfs
+	python3 switch/compile_tev.py $(OUT) $(TOOLS)/uam
+$(OUT)/romfs/SAMPLERS.dksh: $(OUT)/SAMPLERS.glsl
+	mkdir -p $(@D)
+	$(TOOLS)/uam -s frag -o $@ $<
+$(OUT)/romfs/DECODE.dksh $(OUT)/romfs/GRAPHICS.dksh $(OUT)/romfs/IMPORT.dksh $(OUT)/romfs/EXPORT.dksh: $(OUT)/romfs/%.dksh: switch/raster.comp
 	mkdir -p $(@D)
 	sed '1a #define $*' $< > $(OUT)/$*.glsl
-	$(TOOLS)/uam -s $(if $(filter GRAPHICS,$*),frag,comp) -o $@ $(OUT)/$*.glsl
-$(OUT)/switch/deko.o: switch/graphics.inc
-$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh)
+	$(TOOLS)/uam -s $(if $(filter GRAPHICS SAMPLERS,$*),frag,comp) -o $@ $(OUT)/$*.glsl
+$(OUT)/switch/deko.o: CXXFLAGS += -I$(OUT)
+$(OUT)/switch/deko.o: switch/graphics.inc switch/textures.inc $(OUT)/tev.inc
+$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh SAMPLERS.dksh tev.bin DECODE.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh)
 	$(TOOLS)/nacptool --create 'NSMB2 deko3d' 'nsmb2_nx' '0.2' $(OUT)/app.nacp
 	$(TOOLS)/elf2nro $< $@ --nacp=$(OUT)/app.nacp --romfsdir=$(OUT)/romfs
 media: $(MEDIA)
@@ -88,7 +95,7 @@ $(OUT)/raster.cpp $(OUT)/gsp.cpp $(OUT)/pica.cpp $(OUT)/transfer.cpp &: switch/p
 $(OUT)/video/transfer.o: $(OUT)/transfer.cpp switch/transfer.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
-$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc
+$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc switch/geometry.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
 $(OUT)/raster.o: $(OUT)/raster.cpp switch/tiles.inc

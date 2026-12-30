@@ -1,5 +1,6 @@
 #include <deko3d.hpp>
 #include "log.h"
+#include "video/color.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -20,7 +21,7 @@ struct Compute {
         }
     }
     dk::UniqueDevice device = dk::DeviceMaker{}.setCbDebug(debug).create();
-    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x100000}
+    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x300000}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code).create();
     dk::UniqueMemBlock commands = dk::MemBlockMaker{device, 0x200000}.create();
     dk::UniqueMemBlock stamps = dk::MemBlockMaker{device, 0x1000}.create();
@@ -32,9 +33,42 @@ struct Compute {
         .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
     dk::UniqueCmdBuf cmd = dk::CmdBufMaker{device}.create();
     dk::UniqueQueue queue = dk::QueueMaker{device}.setPerWarpScratchMemorySize(0x4000).create();
+    dk::UniqueMemBlock texels = dk::MemBlockMaker{device, 0x4000000}
+        .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
+    dk::UniqueMemBlock descriptors = dk::MemBlockMaker{device, 0x440000}
+        .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
+    dk::Fence complete;
+    dk::Shader decode, sampled;
     dk::Shader shader, vertex, fragment, unpack, pack;
+    std::vector<dk::Shader> programs;
+    bool loadPrograms() {
+        FILE *file=fopen("romfs:/tev.bin","rb");
+        if(!file) return false;
+        uint32_t count=0,offset=0x100000;
+        bool ok=fread(&count,4,1,file)==1 && count>0 && count<=256;
+        if(ok) programs.resize(count);
+        for(unsigned i=0;ok && i<count;++i) {
+            uint32_t bytes=0;
+            ok=fread(&bytes,4,1,file)==1 && bytes>=24 && bytes<=0x20000;
+            if(!ok) break;
+            std::vector<uint32_t> blob((bytes+3)/4);
+            ok=fread(blob.data(),bytes,1,file)==1;
+            uint32_t control=blob[2],size=blob[3];
+            if(!ok || control<24 || control>bytes || size>bytes-control || size>code.getSize()-offset) {
+                ok=false; break;
+            }
+            memcpy(static_cast<char*>(code.getCpuAddr())+offset,
+                   reinterpret_cast<const char*>(blob.data())+control,size);
+            dk::ShaderMaker{code,offset}.setControl(blob.data()).initialize(programs[i]);
+            offset+=(size+255)&~255u;
+        }
+        fclose(file);
+        return ok;
+    }
     bool load() {
-        return loadShader(shader,"romfs:/raster.dksh",0) &&
+        return loadPrograms() && loadShader(decode,"romfs:/DECODE.dksh",0xc0000) &&
+               loadShader(sampled,"romfs:/SAMPLERS.dksh",0xe0000) &&
+               loadShader(shader,"romfs:/raster.dksh",0) &&
                loadShader(vertex,"romfs:/native.dksh",0x40000) &&
                loadShader(fragment,"romfs:/GRAPHICS.dksh",0x60000) &&
                loadShader(unpack,"romfs:/IMPORT.dksh",0x80000) &&
@@ -63,6 +97,11 @@ std::atomic<unsigned> reused{};
 std::atomic<unsigned> reusedTiles{};
 std::atomic<unsigned> hardwareTris{},computeTris{};
 std::atomic<long long> gpuNs{};
+#include "textures.inc"
+static std::atomic<unsigned> specialized{}, generic{};
+#include "tev.inc"
+static std::atomic<unsigned> mergedPasses{},cleared{},noImport{},zClears{};
+static std::atomic<long long> setupNs{},drawNs{},packNs{};
 #include "graphics.inc"
 struct CachedBatch {
     std::vector<uint32_t> input;
@@ -162,8 +201,22 @@ extern "C" unsigned deko_count(bool accelerated) {
     return (accelerated ? gpuTris : cpuTris).exchange(0);
 }
 void count_cpu(unsigned n) { cpuTris += n; }
+static std::atomic<unsigned> projected{}, deferred{};
+static std::atomic<unsigned> lightHits{},lightCalls{};
+void count_lighting(unsigned hits,unsigned calls) {
+    lightHits+=hits;
+    lightCalls+=calls;
+}
+void count_merge(unsigned n) { mergedPasses+=n; }
 void gpu_profile(FILE *f) {
+    fprintf(f, " merged=%u clear=%u zclear=%u noimport=%u pre_ms=%.2f draw_ms=%.2f export_ms=%.2f",
+            mergedPasses.exchange(0),cleared.exchange(0),zClears.exchange(0),noImport.exchange(0),
+            setupNs.exchange(0)/1e6,drawNs.exchange(0)/1e6,packNs.exchange(0)/1e6);
+    fprintf(f, " light_hits=%u light_total=%u",lightHits.exchange(0),lightCalls.exchange(0));
+    fprintf(f, " direct=%u generic=%u",specialized.exchange(0),generic.exchange(0));
+    fprintf(f, " projected=%u pipelined=%u",projected.exchange(0),deferred.exchange(0));
     fprintf(f, " gpu_ms=%.2f",gpuNs.exchange(0)/1e6);
+    fprintf(f, " sampled=%u decoded=%u",sampledDraws.exchange(0),decodedTextures.exchange(0));
     fprintf(f, " graphics=%u compute=%u",hardwareTris.exchange(0),computeTris.exchange(0));
     fprintf(f, " reused=%u tiles=%u", reused.exchange(0),reusedTiles.exchange(0));
     fprintf(f, " jobs=%lld MB=%.2f upload=%.1f wait=%.1f read=%.1f",
@@ -171,7 +224,61 @@ void gpu_profile(FILE *f) {
             upload.exchange(0)/1e6, wait.exchange(0)/1e6, download.exchange(0)/1e6);
 }
 
-bool dispatch_tiles(const Words &words, const Words &records, uint8_t *color, size_t cb, uint8_t *depth, size_t db, unsigned tris) {
+// A single in-flight packet owns the staging buffer until a dependency,
+// the next submission, or the end of the PICA list. No guest pointers
+// survive the completion interrupt.
+struct PendingDraw {
+    uint8_t *color,*depth;
+    size_t cb,db;
+    uint32_t co,zo;
+    CachedBatch *cache;
+    bool graphics;
+};
+static PendingDraw pending{};
+
+void count_projected(unsigned n) { projected+=n; }
+
+void finish_draw() {
+    if(!pending.cb && !pending.db) return;
+    auto &g=*gpu;
+    auto [color,depth,cb,db,co,zo,cache,graphics]=pending;
+    auto p=static_cast<uint32_t*>(g.data.getCpuAddr());
+    using namespace std::chrono;
+    auto before=steady_clock::now();
+    if(g.complete.wait()!=DkResult_Success) fatal("deko3d fence failed");
+    auto done = steady_clock::now();
+    if (g.queue.isInErrorState()) fatal("deko3d draw failed");
+    auto stamps=static_cast<volatile uint64_t*>(g.stamps.getCpuAddr());
+    gpuNs+=dkTimestampToNs(stamps[3]-stamps[1]);
+    if(graphics) {
+        setupNs+=dkTimestampToNs(stamps[5]-stamps[1]);
+        drawNs+=dkTimestampToNs(stamps[7]-stamps[5]);
+        packNs+=dkTimestampToNs(stamps[3]-stamps[7]);
+    }
+    // The CPU has not dirtied these cache lines since submission.
+    g.data.flushCpuCache(0, (co*4+cb+db+63)&~63u);
+    if (cb) memcpy(color, p + co, cb);
+    if (db) memcpy(depth, p + zo, db);
+    if (cache) {
+        auto &hit=*cache;
+        if (cb) hit.color.assign(color,color+cb);
+        if (db) hit.depth.assign(depth,depth+db);
+    }
+    wait+=duration_cast<nanoseconds>(done-before).count();
+    download+=duration_cast<nanoseconds>(steady_clock::now()-done).count();
+    pending={};
+}
+
+void sync_source(const void *src,size_t bytes) {
+    auto overlaps=[&](uint8_t *ptr,size_t len) {
+        return len && uintptr_t(src)<uintptr_t(ptr)+len && uintptr_t(ptr)<uintptr_t(src)+bytes;
+    };
+    if(overlaps(pending.color,pending.cb) || overlaps(pending.depth,pending.db)) finish_draw();
+}
+
+bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t cb, uint8_t *depth, size_t db, unsigned tris) {
+    if(pending.cb || pending.db) ++deferred;
+    finish_draw();
     auto &g = *gpu;
     auto p = static_cast<uint32_t *>(g.data.getCpuAddr());
     if (g.queue.isInErrorState()) return false;
@@ -199,14 +306,23 @@ bool dispatch_tiles(const Words &words, const Words &records, uint8_t *color, si
     }
     using namespace std::chrono;
     auto start = steady_clock::now();
-    memcpy(p, words.data(), words.size() * sizeof(uint32_t));
+    // Reserve the usual output offsets even when the initial pixels can
+    // be reconstructed with a hardware clear. Do not upload those planes.
+    auto planes=clear_planes(words);
+    if(planes) {
+        memcpy(p,words.data(),words[0]*4);
+        if(!(planes&1)) memcpy(p+words[0],words.data()+words[0],cb);
+        if(db && !(planes&2)) memcpy(p+words[1],words.data()+words[1],db);
+        size_t tail=words[0]+(cb+db)/4;
+        memcpy(p+tail,words.data()+tail,(words.size()-tail)*4);
+    } else memcpy(p, words.data(), words.size() * sizeof(uint32_t));
     if(!words[7] && cacheable && recent) restore_tiles(*recent,words,records,p);
-    g.data.flushCpuCache(0, (words.size()*4+63)&~63u);
+
     g.cmd.clear();
     g.cmd.addMemory(g.commands, 0, g.commands.getSize());
     g.cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr());
     if(words[7]) {
-        drawGraphics(g,words,records);
+        drawGraphics(g,words,records,planes);
         hardwareTris+=tris;
     } else {
         g.cmd.bindShaders(DkStageFlag_Compute, {&g.shader});
@@ -218,29 +334,21 @@ bool dispatch_tiles(const Words &words, const Words &records, uint8_t *color, si
     g.cmd.barrier(DkBarrier_Primitives,0);
     g.cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr()+16);
     if (g.queue.isInErrorState()) fatal("deko3d queue failed before submission");
+    g.data.flushCpuCache(0, (words.size()*4+63)&~63u);
     auto submitted = steady_clock::now();
     g.queue.submitCommands(g.cmd.finishList());
-    g.queue.waitIdle();
-    auto done = steady_clock::now();
-    if (g.queue.isInErrorState()) fatal("deko3d draw failed");
-    auto stamps=static_cast<volatile uint64_t*>(g.stamps.getCpuAddr());
-    gpuNs+=dkTimestampToNs(stamps[3]-stamps[1]);
-    // The CPU has not dirtied these cache lines since submission.
-    g.data.flushCpuCache(0, (words[0]*4+cb+db+63)&~63u);
-    if (cb) memcpy(color, p + words[0], cb);
-    if (db) memcpy(depth, p + words[1], db);
-    if (cacheable) {
-        hit.input=words;
-        hit.records=records;
-        if (cb) hit.color.assign(color,color+cb);
-        if (db) hit.depth.assign(depth,depth+db);
-    }
-    upload += duration_cast<nanoseconds>(submitted-start).count();
-    wait += duration_cast<nanoseconds>(done-submitted).count();
-    download += duration_cast<nanoseconds>(steady_clock::now()-done).count();
+    g.queue.signalFence(g.complete,true);
+    g.queue.flush();
+    pending={color,depth,cb,db,words[0],words[1],cacheable?&hit:nullptr,words[7]!=0};
     totalBytes += words.size()*4;
+    if(cacheable) {
+        // The submitted commands read g.data. Rotate host storage instead
+        // of copying another full packet into the reuse cache.
+        hit.input.swap(words);
+        hit.records=records;
+    }
+    upload+=duration_cast<nanoseconds>(submitted-start).count();
     ++calls;
     gpuTris += tris;
     return true;
 }
-

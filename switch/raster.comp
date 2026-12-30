@@ -1,9 +1,19 @@
 #version 460
+#ifdef SAMPLERS
+#define GRAPHICS
+layout(binding=0) uniform sampler2D tex0;
+layout(binding=1) uniform sampler2D tex1;
+layout(binding=2) uniform sampler2D tex2;
+#endif
 #ifndef GRAPHICS
 layout(local_size_x=8,local_size_y=8) in;
 shared uint packedColor[64], packedDepth[64];
 #endif
+#ifdef GRAPHICS
+layout(std430,binding=0) readonly buffer Memory { uint m[4194304]; };
+#else
 layout(std430,binding=0) buffer Memory { uint m[4194304]; };
+#endif
 
 
 // Shader memory is a fixed 16 MiB staging allocation.
@@ -167,13 +177,17 @@ void stencilOp(uint s,uint op,inout uint depth) {
     depth=(depth&~(mask<<24))|((val&mask)<<24);
 }
 #ifdef GRAPHICS
-layout(location=0) flat in uint triangle;
-layout(location=1) noperspective in vec3 bary;
+layout(location=0) flat in uvec2 drawInfo;
+layout(location=1) noperspective in vec3 zwq;
+layout(location=2) noperspective in vec4 color;
+layout(location=3) noperspective in vec4 uv01;
+layout(location=4) noperspective in vec2 uv2;
+layout(location=5) noperspective in vec4 light0;
+layout(location=6) noperspective in vec4 light1;
 layout(location=0) out vec4 resultColor;
 void main() {
-    uint t=triangle;
+    uint s=drawInfo.x,d=drawInfo.y;
     ivec2 pixel=ivec2(gl_FragCoord.xy);
-    vec3 b=bary;
 #define REJECT discard
 #else
 #define REJECT return
@@ -186,42 +200,67 @@ void shade(uint t,ivec2 pixel,inout uint color,inout uint depth) {
             ivec3(wordAt(t+5),wordAt(t+9),wordAt(t+13));
     if(any(lessThan(a,ivec3(wordAt(t+6),wordAt(t+10),wordAt(t+14))))) return;
     b=vec3(a)*uintBitsToFloat(wordAt(t+2));
-#endif
     uint s=wordAt(t),d=wordAt(t+1),v=t+15;
+#endif
     if(wordAt(s+22)==1 && pixel.x>=int(wordAt(s+23)) && pixel.y>=int(wordAt(s+24)) &&
        pixel.x<=int(wordAt(s+25)) && pixel.y<=int(wordAt(s+26))) REJECT;
+#ifdef GRAPHICS
+    float w=1./zwq.y;
+    float z=zwq.x*(wordAt(s+6)!=0?w:1.);
+    gl_FragDepth=clamp(z,0.,1.);
+    ivec4 primary=ivec4(clamp(color*(255.*w)+0.5,0.,255.));
+    vec2 uv=uv01.xy*((wordAt(s+11)!=0 && zwq.z!=0.)?1./zwq.z:w);
+#else
     float w=1./interp(v+1,b);
     float z=interp(v,b)*(wordAt(s+6)!=0?w:1.);
-#ifdef GRAPHICS
-    gl_FragDepth=clamp(z,0.,1.);
-#else
     uint mask=wordAt(6)==2?65535u:16777215u;
     uint dz=uint(clamp(z,0.,1.)*float(mask));
     bool depthPass=wordAt(6)==0 || pass(wordAt(s+4),dz,depth&mask);
     if(!depthPass && wordAt(s+16)==0) return;
-#endif
     b*=w;
     ivec4 primary=ivec4(clamp(vec4(interp(v+2,b),interp(v+3,b),interp(v+4,b),interp(v+5,b))*255.+0.5,0.,255.));
     vec2 uv=vec2(interp(v+6,b),interp(v+7,b));
     if(wordAt(s+11)!=0 && interp(v+12,b)!=0.) uv/=interp(v+12,b);
+#endif
     ivec4 t0=ivec4(0),t1=ivec4(0),t2=ivec4(0);
+#ifdef SAMPLERS
+    if(wordAt(d)!=0) t0=ivec4(textureLod(tex0,uv,0.)*255.+0.5);
+    if(wordAt(d+8)!=0) t1=ivec4(textureLod(tex1,uv01.zw*w,0.)*255.+0.5);
+    if(wordAt(d+16)!=0) t2=ivec4(textureLod(tex2,(wordAt(s+10)==0?uv2:uv01.zw)*w,0.)*255.+0.5);
+#else
     for(uint unit=0;unit<3;unit++) {
         if(wordAt(d+8*unit)==0) continue;
         uint off=(unit==2 && wordAt(s+10)==0)?10u:8u;
+#ifdef GRAPHICS
+        vec2 coords=unit==0?uv:(off==10?uv2:uv01.zw)*w;
+#else
         vec2 coords=unit==0?uv:vec2(interp(v+off,b),interp(v+off+1,b));
+#endif
         ivec4 tex=sampleUnit(d+unit*8,coords);
         if(unit==0) t0=tex;
         if(unit==1) t1=tex;
         if(unit==2) t2=tex;
     }
+#endif
     diffuse=ivec4(0); specular=ivec4(0);
     if(wordAt(s+12)!=0) {
+#ifdef GRAPHICS
+        diffuse=ivec4(clamp(light0*w+0.5,0.,255.));
+        specular=ivec4(clamp(light1*w+0.5,0.,255.));
+#else
         vec3 weights=b*vec3(uintBitsToFloat(wordAt(v+1)),uintBitsToFloat(wordAt(v+14)),uintBitsToFloat(wordAt(v+27)));
         diffuse=lightAt(t+58,weights);
         specular=lightAt(t+59,weights);
+#endif
     }
     ivec4 prev=ivec4(0),buf=unpack8(wordAt(s+1)),nextBuf=buf;
-    for(uint j=0;j<min(wordAt(s),6u);j++) {
+    uint mode=wordAt(s)>>8;
+    if(mode!=0u) {
+        ivec4 first=mode==1u?255-t0:mode==2u?ivec4(255-t0.rgb,t0.a):t0;
+        ivec4 second=255-first;
+        ivec4 a=unpack8(wordAt(d+43)),c=unpack8(wordAt(d+48));
+        prev=min(first*a/255+second*c/255,255)*primary/255;
+    } else for(uint j=0;j<min(wordAt(s),6u);j++) {
         uint stage=d+24+j*5,op=wordAt(stage+3);
         ivec4 k=unpack8(wordAt(stage+4));
         ivec4 arg0=operand(wordAt(stage+0),primary,t0,t1,t2,buf,k,prev);
@@ -274,7 +313,18 @@ void shade(uint t,ivec2 pixel,inout uint color,inout uint depth) {
 #if defined(IMPORT) || defined(EXPORT)
 layout(std430,binding=1) buffer Linear { uint pixels[2097152]; };
 #endif
+#ifdef DECODE
+layout(std430,binding=1) writeonly buffer Decoded { uint rgba[16777216]; };
+layout(std430,binding=2) readonly buffer Tiles { uvec4 jobs[262144]; };
+#endif
 void main() {
+#ifdef DECODE
+    uvec4 job=jobs[gl_WorkGroupID.x+512u*gl_WorkGroupID.y];
+    if(job.x==0u) return;
+    uvec2 xy=gl_LocalInvocationID.xy+uvec2(job.z&65535u,job.z>>16);
+    rgba[job.y+xy.y*job.w+xy.x]=encode(0u,fetchTexel(job.x,ivec2(xy)).abgr);
+    return;
+#endif
     if (m[2]==0u) {
         m[8+gl_LocalInvocationIndex]=gl_LocalInvocationIndex+17u;
         return;
@@ -288,10 +338,15 @@ void main() {
     uint pos=gl_GlobalInvocationID.y*m[2]+gl_GlobalInvocationID.x;
 #endif
 #ifdef IMPORT
-    uint c=readPixel(m[0],index,m[5]), z=readPixel(m[1],index,m[6]);
-    pixels[pos]=encode(0u,decode(m[4],c).abgr);
-    if(m[6]==2) z=(z<<8)|(z>>8);
-    pixels[pos+1048576u]=(z<<8)|(z>>24);
+    if((m[8]&1u)==0u) {
+        uint c=readPixel(m[0],index,m[5]);
+        pixels[pos]=encode(0u,decode(m[4],c).abgr);
+    }
+    if(m[6]!=0u && (m[8]&2u)==0u) {
+        uint z=readPixel(m[1],index,m[6]);
+        if(m[6]==2) z=(z<<8)|(z>>8);
+        pixels[pos+1048576u]=(z<<8)|(z>>24);
+    }
 #else
 #ifdef EXPORT
     uint c=encode(m[4],unpack8(pixels[pos]));
@@ -319,14 +374,12 @@ void main() {
             m[pos]=(value&65535u)|(high<<16);
         } else if(bytes==4) {
             m[pos]=value;
-        } else {
-            uint mask=bytes==2?65535u:16777215u;
-            atomicAnd(m[pos],~(mask<<shift));
-            atomicOr(m[pos],(value&mask)<<shift);
-            if(shift+8*bytes>32) {
-                atomicAnd(m[pos+1],~(mask>>(32-shift)));
-                atomicOr(m[pos+1],(value&mask)>>(32-shift));
-            }
+        } else if(bytes==3 && lane<48) {
+            // 64 packed 24-bit pixels are 48 words. One writer per word.
+            uint j=lane*4/3, bits=(lane%3)*8;
+            uint lo=plane==0?packedColor[j]:packedDepth[j];
+            uint hi=plane==0?packedColor[j+1]:packedDepth[j+1];
+            m[base+target*48+lane]=((lo&0xffffffu)>>bits)|(hi<<(24-bits));
         }
     }
 #endif

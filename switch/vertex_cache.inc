@@ -40,7 +40,6 @@ static void select_program() {
 
 static void shade_cached(uint32_t entry,const Vec4 *in,Vec4 *out) {
     if(native) {
-        native_vertices.fetch_add(1,std::memory_order_relaxed);
         native(vs,in,out);
         return;
     }

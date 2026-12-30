@@ -105,7 +105,67 @@ def generate(source, paths):
     arithmetic = arithmetic.replace("dest, desc;", "dest;")
     arithmetic = re.sub(r"desc = s.swizzle\[.*?\];", "", arithmetic)
     arithmetic = arithmetic.replace("opcode %#x at %#x\", op, pc", "opcode %#x\", op")
+    # GCC vector expressions map to NEON on the Switch and can run in
+    # the same differential tests on x86. Preserve 0 * infinity and NaNs.
+    yield "#include <fenv.h>"
     yield prefix
+    yield """
+static inline Vec4 native_product(Vec4 a,Vec4 b) {
+    typedef float Lanes __attribute__((vector_size(16)));
+    Lanes x,y;
+    memcpy(&x,a.v,16);
+    memcpy(&y,b.v,16);
+    Lanes z=x*y;
+    Lanes r=((z!=z)&(x==x)&(y==y)) ? Lanes{} : z;
+    Vec4 out;
+    memcpy(out.v,&r,16);
+    return out;
+}
+"""
+    for count, suffix in [(4, ""), (3, " + b[3]"), (3, "")]:
+        old = "float d = " + " + ".join(f"mul(a[{i}], b[{i}])" for i in range(count)) + suffix + ";"
+        new = "auto p = native_product(a,b); float d = " + " + ".join(f"p[{i}]" for i in range(count)) + suffix + ";"
+        assert old in arithmetic
+        arithmetic = arithmetic.replace(old,new)
+    arithmetic = arithmetic.replace("for (int i = 0; i < 4; i++) r[i] = mul(a[i], b[i]);", "r=native_product(a,b);")
+    arithmetic = arithmetic.replace("for (int i = 0; i < 4; i++) r[i] = mul(a[i], b[i]) + c[i];",
+                                    "r=native_product(a,b); for(int i=0;i<4;i++) r[i]+=c[i];")
+    # The PICA defines 0 * infinity as zero. A normal ARM multiply sets
+    # FPSR.IOC for that case. Retry the vertex with strict arithmetic if
+    # any instruction raised invalid. Keep status private to this thread.
+    yield """
+#if defined(__aarch64__)
+static inline uint64_t read_status() {
+    uint64_t value;
+    asm volatile("mrs %0, fpsr" : "=r"(value) :: "memory");
+    return value;
+}
+static inline void write_status(uint64_t value) {
+    asm volatile("msr fpsr, %0" :: "r"(value) : "memory");
+}
+#endif
+template<auto Fast,auto Strict>
+static void checked(const ShaderSetup &s,const Vec4 *in,Vec4 *out) {
+#if defined(__aarch64__)
+    auto saved=read_status();
+    if(saved&1) write_status(saved&~1ULL);
+    Fast(s,in,out);
+    auto status=read_status();
+    if(saved&1) write_status(saved|status);
+    if(!(status&1)) return;
+#else
+    int saved=fetestexcept(FE_INVALID);
+    feclearexcept(FE_INVALID);
+    Fast(s,in,out);
+    int status=fetestexcept(FE_INVALID);
+    if(saved) feraiseexcept(FE_INVALID);
+    if(!status) return;
+#endif
+    // The caller supplies zeroed output registers. Branches may change.
+    memset(out,0,sizeof(Vec4)*16);
+    Strict(s,in,out);
+}
+"""
     yield "using Native = void (*)(const ShaderSetup&, const Vec4*, Vec4*);"
     cases = []
     tests = []
@@ -119,12 +179,14 @@ def generate(source, paths):
         for entry in entries:
             fn = f"{name}_{entry}"
             program = translate(code, desc, entry)
-            yield f"static void {fn}(const ShaderSetup &s,const Vec4 *in,Vec4 *out) {{"
+            yield "template<bool strict>"
+            yield f"static __attribute__((noinline)) void {fn}(const ShaderSetup &s,const Vec4 *in,Vec4 *out) {{"
             yield init
             yield "int repeat=0; auto alu=[&](uint32_t ins,uint32_t desc) __attribute__((always_inline)) {uint32_t op=ins>>26;"
-            yield arithmetic + "};"
+            yield "auto product=[](Vec4 a,Vec4 b) { if constexpr(strict) return native_product(a,b); for(int i=0;i<4;i++) a[i]*=b[i]; return a; };"
+            yield arithmetic.replace("native_product(a,b)", "product(a,b)") + "};"
             yield program + "}"
-            cases.append(f"case {entry}: return {fn};")
+            cases.append(f"case {entry}: return checked<{fn}<false>,{fn}<true>>;")
             tests.append(f"check({name}_code,{name}_desc,{entry});")
         cases.append("}")
     yield "Native find_native(const ShaderSetup &s,uint32_t entry) {"

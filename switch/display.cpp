@@ -37,7 +37,7 @@ std::atomic<unsigned> flips{};
 extern "C" void nx_flip() { ++flips; }
 extern "C" unsigned deko_count(bool);
 void gpu_profile(FILE *);
-namespace pica { extern std::atomic<unsigned> native_vertices, other_vertices; }
+namespace pica { extern std::atomic<unsigned> native_vertices, other_vertices, reused_vertices; }
 extern "C" void record_fps() {
     using namespace std::chrono;
     static auto start = steady_clock::now();
@@ -49,7 +49,7 @@ extern "C" void record_fps() {
     if (FILE *f = fopen("sdmc:/switch/nsmb2_nx/fps.log", "a")) {
         fprintf(f, "%.2f top flips/s over %.2fs, %u GPU tris, %u CPU tris", frames / seconds, seconds, deko_count(true), deko_count(false));
         gpu_profile(f);
-        fprintf(f, " native=%u fallback=%u", pica::native_vertices.exchange(0), pica::other_vertices.exchange(0));
+        fprintf(f, " vertex_reuse=%u native=%u fallback=%u", pica::reused_vertices.exchange(0), pica::native_vertices.exchange(0), pica::other_vertices.exchange(0));
         fprintf(f, " cmd=%.1f vertex=%.1f raster=%.1f transfer=%.1f ms\n", pica::time_commands.exchange(0)/1e6,
                 pica::time_vertices.exchange(0)/1e6, pica::time_raster.exchange(0)/1e6, pica::time_transfer.exchange(0)/1e6);
         fclose(f);
