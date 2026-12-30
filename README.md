@@ -4,6 +4,8 @@ our discord : https://discord.gg/eSsxcM6E65
 
 Experimental native Windows x64 port of the European Nintendo 3DS release (`CTR-P-ABEP`). The build translates the original ARM and Thumb code to C and compiles it for x64. It reads the original game resources from a local cartridge image.
 
+For the experimental Nintendo Switch build, see [Switch setup and performance](switch/README.md).
+
 ## Quick start
 
 1. Install Python 3.11 or newer and the Visual Studio **Desktop development with C++** workload. See [BUILD.md](BUILD.md) for the required components.

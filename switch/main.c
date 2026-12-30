@@ -13,9 +13,8 @@ bool update_controls(uint32_t buttons, int x, int y, int tx, int ty);
 void draw_lcd(uint8_t *pixels, uint32_t stride);
 void record_fps(void);
 
-void nx_pin_worker(int lane) {
-    svcSetThreadCoreMask(CUR_THREAD_HANDLE, lane, 1u << lane);
-}
+bool deko_start(void);
+void deko_stop(void);
 
 static bool poll_input(PadState *pad) {
     static const u64 keys[] = {
@@ -45,7 +44,9 @@ static void boot(void) {
     FILE *f = fopen("romfs:/code.bin", "rb");
     bool loaded = f && fread(recomp_mem + CODE, 1, CODE_SIZE, f) == CODE_SIZE;
     if (f) fclose(f);
+    bool graphics = deko_start();
     romfsExit();
+    if (!graphics) { puts("Cannot load deko3d shader"); return; }
     if (!loaded || rd32(CODE + 64) != BSS || rd32(CODE + 68) != END) {
         puts("Unexpected code image");
         return;
@@ -72,6 +73,10 @@ static void boot(void) {
     start_guest();
 }
 
+void nx_timer_core(void) {
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1ULL << 2);
+}
+
 int main(void) {
     consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -81,6 +86,7 @@ int main(void) {
     puts("\n  NSMB2 EUR   /   ARM64 startup diagnostics\n");
     consoleUpdate(NULL);
     boot();
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1ULL << 1);
     bool reported = false;
     Framebuffer fb = {0};
     bool video = false;
@@ -122,6 +128,7 @@ int main(void) {
         } else svcSleepThread(2000000);
     }
     stop_guest();
+    deko_stop();
     free(recomp_mem);
     if (video) framebufferClose(&fb);
     else consoleExit(NULL);

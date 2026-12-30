@@ -8,7 +8,13 @@ GEN := generated/nsmb2-eur
 OUT := build/nx
 CFLAGS := -O2 -ffp-contract=off -fPIE -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -D__SWITCH__ -I$(NX)/include -I$(RT)/include -I$(GEN) -ffunction-sections -fdata-sections
 GAME := $(patsubst $(GEN)/%.c,$(OUT)/%.o,$(wildcard $(GEN)/*.c))
+.PHONY: all game media package
+.DELETE_ON_ERROR:
 all: $(OUT)/nsmb2.nro
+package: $(OUT)/nsmb2.nro extracted/NSMB2-EUR.cxi extracted/shared-font.bcfnt extracted/mii.romfs
+	python3 tools/verify_extraction.py extracted/NSMB2-EUR.cxi
+	mkdir -p dist/switch/nsmb2_nx
+	cp $^ dist/switch/nsmb2_nx/
 game: $(GAME)
 $(OUT):
 	mkdir -p $@
@@ -42,20 +48,55 @@ $(OUT)/arm_ops.o: $(RT)/src/arm_ops.c | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/main.o: switch/main.c | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/nsmb2.elf: switch/runtime.cpp switch/display.cpp src/shared_font.cpp src/save_storage.cpp $(MEDIA) $(OUT)/main.o $(OUT)/arm_ops.o $(KERNEL) $(GAME) | $(OUT)
-	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -specs=$(NX)/switch.specs -Wl,--gc-sections $^ -L$(NX)/lib -lnx -lm -o $@
+$(OUT)/switch/%.o: switch/%.cpp $(PATCHED)/stamp switch/lifetime.h
+	mkdir -p $(@D)
+	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -c $< -o $@
+$(OUT)/src/%.o: src/%.cpp $(PATCHED)/stamp
+	mkdir -p $(@D)
+	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -c $< -o $@
+$(OUT)/native.cpp: $(RT)/src/video/shader.cpp switch/native_shader.py extracted/nsmb2-eur/code.bin extracted/NSMB2-EUR.cxi | $(OUT)
+	python3 switch/native_shader.py $< $@ extracted/nsmb2-eur/code.bin extracted/NSMB2-EUR.cxi
+$(OUT)/native.o: $(OUT)/native.cpp
+	$(CXX) $(CXXFLAGS) -O3 -fno-math-errno -I$(RT)/src/video -c $< -o $@
+.PHONY: test-shaders
+test-shaders: $(OUT)/native.cpp
+	g++ -O2 -ffp-contract=off -fno-math-errno -std=c++20 -I$(OUT) -I$(RT)/src -I$(RT)/src/video switch/test_shader.cpp $(RT)/src/video/shader.cpp -o $(OUT)/test-shaders
+	$(OUT)/test-shaders
+$(OUT)/nsmb2.elf: $(addprefix $(OUT)/,switch/runtime.o switch/display.o switch/deko.o src/shared_font.o src/save_storage.o native.o) $(MEDIA) $(OUT)/main.o $(OUT)/arm_ops.o $(KERNEL) $(GAME) | $(OUT)
+	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -specs=$(NX)/switch.specs -Wl,--gc-sections $^ -L$(NX)/lib -ldeko3d -lnx -lm -o $@
 $(OUT)/romfs/code.bin: extracted/nsmb2-eur/code.bin
 	echo '596068edc3508aa8822cc389461b585d530875b02a66070fc0af25fe88e98c94  $<' | sha256sum -c -
 	mkdir -p $(@D)
 	cp $< $@
-$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin
-	$(TOOLS)/nacptool --create 'NSMB2 startup test' 'nsmb2_nx' '0.1' $(OUT)/app.nacp
+$(OUT)/romfs/raster.dksh: switch/raster.comp
+	mkdir -p $(@D)
+	$(TOOLS)/uam -s comp -o $@ $<
+$(OUT)/romfs/native.dksh: switch/native.vert
+	mkdir -p $(@D)
+	$(TOOLS)/uam -s vert -o $@ $<
+$(OUT)/romfs/GRAPHICS.dksh $(OUT)/romfs/IMPORT.dksh $(OUT)/romfs/EXPORT.dksh: $(OUT)/romfs/%.dksh: switch/raster.comp
+	mkdir -p $(@D)
+	sed '1a #define $*' $< > $(OUT)/$*.glsl
+	$(TOOLS)/uam -s $(if $(filter GRAPHICS,$*),frag,comp) -o $@ $(OUT)/$*.glsl
+$(OUT)/switch/deko.o: switch/graphics.inc
+$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh)
+	$(TOOLS)/nacptool --create 'NSMB2 deko3d' 'nsmb2_nx' '0.2' $(OUT)/app.nacp
 	$(TOOLS)/elf2nro $< $@ --nacp=$(OUT)/app.nacp --romfsdir=$(OUT)/romfs
 media: $(MEDIA)
-$(OUT)/raster.cpp $(OUT)/gsp.cpp &: switch/prepare_video.py $(RT)/src/video/raster.cpp $(RT)/src/hle/gsp.cpp | $(OUT)
+$(OUT)/raster.cpp $(OUT)/gsp.cpp $(OUT)/pica.cpp $(OUT)/transfer.cpp &: switch/prepare_video.py $(RT)/src/video/raster.cpp $(RT)/src/hle/gsp.cpp $(RT)/src/video/pica.cpp $(RT)/src/video/transfer.cpp | $(OUT)
 	python3 $< $(RT)/src $(OUT)
-$(OUT)/raster.o: $(OUT)/raster.cpp
+$(OUT)/video/transfer.o: $(OUT)/transfer.cpp switch/transfer.inc
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
+$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
+$(OUT)/raster.o: $(OUT)/raster.cpp switch/tiles.inc
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
 $(OUT)/hle/gsp.o: $(OUT)/gsp.cpp
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -I$(RT)/src/hle -c $< -o $@
+$(OUT)/video/shader.o: $(RT)/src/video/shader.cpp switch/prepare_shader.py
+	mkdir -p $(@D)
+	python3 switch/prepare_shader.py $< $(OUT)/shader.cpp
+	$(CXX) $(CXXFLAGS) -O3 -fno-math-errno -I$(RT)/src/video -c $(OUT)/shader.cpp -o $@

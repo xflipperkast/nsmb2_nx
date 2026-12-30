@@ -1,0 +1,334 @@
+#version 460
+#ifndef GRAPHICS
+layout(local_size_x=8,local_size_y=8) in;
+shared uint packedColor[64], packedDepth[64];
+#endif
+layout(std430,binding=0) buffer Memory { uint m[4194304]; };
+
+
+// Shader memory is a fixed 16 MiB staging allocation.
+uint wordAt(uint pos) { return m[min(pos,4194303u)]; }
+uint morton(uint x,uint y) {
+    return (x&1u)|((y&1u)<<1)|((x&2u)<<1)|((y&2u)<<2)|((x&4u)<<2)|((y&4u)<<3);
+}
+uint readPixel(uint base,uint i,uint bytes) {
+    uint a=i*bytes, w=base+a/4, shift=(a&3u)*8;
+    uint v=wordAt(w)>>shift;
+    if (shift+bytes*8>32) v|=wordAt(w+1)<<(32-shift);
+    return bytes==4 ? v : v&((1u<<(bytes*8))-1);
+}
+ivec4 unpack8(uint p) { return ivec4(uvec4(p)>>uvec4(0,8,16,24)&255u); }
+int ex5(uint p) { return int(((p&31u)<<3)|((p&31u)>>2)); }
+ivec4 decode(uint fmt,uint v) {
+    if(fmt==0) return unpack8(v).abgr;
+    if(fmt==1) return ivec4(unpack8(v).bgr,255);
+    if(fmt==2) return ivec4(ex5(v>>11),int(((v>>5)&63u)*4+((v>>9)&3u)),ex5(v),255);
+    if(fmt==3) return ivec4(ex5(v>>11),ex5(v>>6),ex5(v>>1),int(v&1u)*255);
+    return ivec4(uvec4(v)>>uvec4(12,8,4,0)&15u)*17;
+}
+uint encode(uint fmt,ivec4 c) {
+    uvec4 v=uvec4(c);
+    if(fmt==0) return (v.r<<24)|(v.g<<16)|(v.b<<8)|v.a;
+    if(fmt==1) return (v.r<<16)|(v.g<<8)|v.b;
+    if(fmt==2) return ((v.r>>3)<<11)|((v.g>>2)<<5)|(v.b>>3);
+    if(fmt==3) return ((v.r>>3)<<11)|((v.g>>3)<<6)|((v.b>>3)<<1)|(v.a>>7);
+    return ((v.r>>4)<<12)|((v.g>>4)<<8)|((v.b>>4)<<4)|(v.a>>4);
+}
+
+int wrapCoord(int x,int size,uint mode) {
+    if(mode==3) {
+        int p=x&(2*size-1);
+        if(p<0) p+=2*size;
+        return min(p,2*size-1-p);
+    }
+    if(mode==2 || mode>=6) return x&(size-1);
+    return clamp(x,0,size-1);
+}
+ivec4 fetchTexel(uint d,ivec2 p) {
+    uint base=wordAt(d), w=wordAt(d+1), h=wordAt(d+2), f=wordAt(d+3);
+    if (((wordAt(d+4)&3u)==1 && (p.x<0 || p.x>=int(w))) ||
+        ((wordAt(d+5)&3u)==1 && (p.y<0 || p.y>=int(h)))) return unpack8(wordAt(d+7));
+    if(w==0 || h==0 || w>2048 || h>2048) return ivec4(0);
+    uint x=uint(wrapCoord(p.x,int(w),wordAt(d+4)));
+    uint y=h-1-uint(wrapCoord(p.y,int(h),wordAt(d+5)));
+    uint tile=(y/8)*(w/8)+x/8;
+    uint i=tile*64+morton(x,y);
+    if(f>=12) {
+        uint sub=(tile*4+((x>>2)&1u)+((y>>2)&1u)*2)*(f==13 ? 4u : 2u)+base;
+        x&=3u; y&=3u;
+        uint bit=x*4+y;
+        int alpha=255;
+        if(f==13) {
+            alpha=int((wordAt(sub+bit/8)>>((bit%8)*4))&15u)*17;
+            sub+=2;
+        }
+        uint lo=wordAt(sub),hi=wordAt(sub+1);
+        bool second=((hi&1u)!=0 ? y : x)>=2;
+        ivec3 rgb=ivec3(uvec3(hi)>>uvec3(24,16,8))&255;
+        if((hi&2u)!=0) {
+            ivec3 delta=((rgb&7)^4)-4;
+            rgb=((rgb>>3)+(second ? delta : ivec3(0)))&31;
+            rgb=(rgb<<3)|(rgb>>2);
+        } else rgb=((rgb>>(second?0:4))&15)*17;
+        uint table=(hi>>(second?2:5))&7u;
+        uint pair=table==0?0x0802u:table==1?0x1105u:table==2?0x1d09u:table==3?0x2a0du:
+                  table==4?0x3c12u:table==5?0x5018u:table==6?0x6a21u:0xb72fu;
+        int delta=int((pair>>(((lo>>bit)&1u)*8))&255u);
+        if(((lo>>(16+bit))&1u)!=0) delta=-delta;
+        return ivec4(clamp(rgb+delta,0,255),alpha);
+    }
+    if(f<5) return decode(f==2?3u:f==3?2u:f,readPixel(base,i,f==0?4u:f==1?3u:2u));
+    uint v=readPixel(base,f>=10?i/2:i,f<=6?2u:1u);
+    int a=int(v&255u),b=int(v>>8);
+    if(f==5) return ivec4(b,b,b,a);
+    if(f==6) return ivec4(b,a,0,255);
+    if(f==7) return ivec4(a,a,a,255);
+    if(f==8) return ivec4(0,0,0,a);
+    if(f==9) return ivec4(ivec3(a>>4),a&15)*17;
+    a=((a>>((i&1u)*4))&15)*17;
+    return f==10?ivec4(a,a,a,255):ivec4(0,0,0,a);
+}
+ivec4 sampleUnit(uint d,vec2 uv) {
+    if(wordAt(d)==0) return ivec4(0);
+    vec2 p=uv*vec2(wordAt(d+1),wordAt(d+2));
+    bool linear=wordAt(d+6)!=0;
+    if(linear) p-=0.5;
+    ivec2 a=ivec2(floor(p)), k=ivec2(fract(p)*16.);
+    ivec4 total=ivec4(0);
+    uint taps=linear?4u:1u;
+    for(uint i=0;i<taps;i++) {
+        ivec2 delta=ivec2(i&1u,i>>1);
+        ivec4 c=fetchTexel(d,a+delta);
+        int weight=(delta.x==0?16-k.x:k.x)*(delta.y==0?16-k.y:k.y);
+        total+=c*(linear?weight:256);
+    }
+    return (total+128)>>8;
+}
+ivec4 diffuse,specular;
+ivec4 source(uint id,ivec4 primary,ivec4 t0,ivec4 t1,ivec4 t2,ivec4 buf,ivec4 k,ivec4 prev) {
+    if(id==0) return primary;
+    if(id==1) return diffuse;
+    if(id==2) return specular;
+    if(id==3) return t0;
+    if(id==4) return t1;
+    if(id==5) return t2;
+    if(id==13) return buf;
+    if(id==14) return k;
+    if(id==15) return prev;
+    return ivec4(0);
+}
+ivec4 operand(uint spec,ivec4 primary,ivec4 t0,ivec4 t1,ivec4 t2,ivec4 buf,ivec4 k,ivec4 prev) {
+    uint co=(spec>>8)&15u,ao=spec>>12;
+    ivec4 c=source(spec&15u,primary,t0,t1,t2,buf,k,prev);
+    ivec4 h=source((spec>>4)&15u,primary,t0,t1,t2,buf,k,prev);
+    ivec3 rgb=co<2?c.rgb:co<4?c.aaa:co<6?c.rrr:co>=12?c.bbb:co>=8?c.ggg:c.rgb;
+    int alpha=ao<2?h.a:ao<4?h.r:ao<6?h.g:h.b;
+    return ivec4((co&1u)!=0?255-rgb:rgb,(ao&1u)!=0?255-alpha:alpha);
+}
+ivec4 combine(uint op,ivec4 a,ivec4 b,ivec4 c) {
+    if(op==1) return a*b/255;
+    if(op==2) return min(a+b,255);
+    if(op==3) return clamp(a+b-128,0,255);
+    if(op==4) return (a*c+b*(255-c))/255;
+    if(op==5) return max(a-b,0);
+    if(op==8) return min((a*b+255*c)/255,255);
+    if(op==9) return min(a+b,255)*c/255;
+    return a;
+}
+ivec4 factor(uint f,ivec4 s,ivec4 d,ivec4 k) {
+    if(f==14) return ivec4(ivec3(min(s.a,255-d.a)),255);
+    uint t=f>>1;
+    ivec4 c=t==0?ivec4(0):t==1?s:t==2?d:t==3?s.aaaa:t==4?d.aaaa:t==5?k:t==6?k.aaaa:ivec4(0);
+    return (f&1u)!=0?255-c:c;
+}
+ivec4 blend(uint cfg,ivec4 s,ivec4 d,ivec4 k) {
+    ivec4 a=s*factor(cfg&15u,s,d,k), b=d*factor((cfg>>4)&15u,s,d,k);
+    uint eq=(cfg>>8)&7u;
+    if(eq==3) return min(s,d);
+    if(eq==4) return max(s,d);
+    return clamp((eq==1?a-b:eq==2?b-a:a+b)/255,0,255);
+}
+bool pass(uint f,uint a,uint b) {
+    return f==1 || (f==2 && a==b) || (f==3 && a!=b) || (f==4 && a<b) ||
+           (f==5 && a<=b) || (f==6 && a>b) || (f==7 && a>=b);
+}
+float interp(uint v,vec3 b) {
+    return dot(b,vec3(uintBitsToFloat(wordAt(v)),uintBitsToFloat(wordAt(v+13)),uintBitsToFloat(wordAt(v+26))));
+}
+ivec4 lightAt(uint a,vec3 b) {
+    return ivec4(clamp(vec4(unpack8(wordAt(a)))*b.x+vec4(unpack8(wordAt(a+2)))*b.y+
+                       vec4(unpack8(wordAt(a+4)))*b.z+0.5,0.,255.));
+}
+void stencilOp(uint s,uint op,inout uint depth) {
+    uint old=depth>>24, mask=wordAt(s+21);
+    op&=7u;
+    uint val=op==0?old:op==1?0u:op==2?wordAt(s+19):op==3?min(old+1,255u):op==4?(old==0?0u:old-1):
+             op==5?~old:op==6?old+1:old-1;
+    depth=(depth&~(mask<<24))|((val&mask)<<24);
+}
+#ifdef GRAPHICS
+layout(location=0) flat in uint triangle;
+layout(location=1) noperspective in vec3 bary;
+layout(location=0) out vec4 resultColor;
+void main() {
+    uint t=triangle;
+    ivec2 pixel=ivec2(gl_FragCoord.xy);
+    vec3 b=bary;
+#define REJECT discard
+#else
+#define REJECT return
+void shade(uint t,ivec2 pixel,inout uint color,inout uint depth) {
+    if(pixel.x<int(wordAt(t+54)) || pixel.x>int(wordAt(t+55)) || pixel.y<int(wordAt(t+56)) || pixel.y>int(wordAt(t+57))) return;
+    ivec2 p=pixel*16+8;
+    vec3 b=vec3(0);
+    ivec3 a=ivec3(wordAt(t+3),wordAt(t+7),wordAt(t+11))*p.x+
+            ivec3(wordAt(t+4),wordAt(t+8),wordAt(t+12))*p.y+
+            ivec3(wordAt(t+5),wordAt(t+9),wordAt(t+13));
+    if(any(lessThan(a,ivec3(wordAt(t+6),wordAt(t+10),wordAt(t+14))))) return;
+    b=vec3(a)*uintBitsToFloat(wordAt(t+2));
+#endif
+    uint s=wordAt(t),d=wordAt(t+1),v=t+15;
+    if(wordAt(s+22)==1 && pixel.x>=int(wordAt(s+23)) && pixel.y>=int(wordAt(s+24)) &&
+       pixel.x<=int(wordAt(s+25)) && pixel.y<=int(wordAt(s+26))) REJECT;
+    float w=1./interp(v+1,b);
+    float z=interp(v,b)*(wordAt(s+6)!=0?w:1.);
+#ifdef GRAPHICS
+    gl_FragDepth=clamp(z,0.,1.);
+#else
+    uint mask=wordAt(6)==2?65535u:16777215u;
+    uint dz=uint(clamp(z,0.,1.)*float(mask));
+    bool depthPass=wordAt(6)==0 || pass(wordAt(s+4),dz,depth&mask);
+    if(!depthPass && wordAt(s+16)==0) return;
+#endif
+    b*=w;
+    ivec4 primary=ivec4(clamp(vec4(interp(v+2,b),interp(v+3,b),interp(v+4,b),interp(v+5,b))*255.+0.5,0.,255.));
+    vec2 uv=vec2(interp(v+6,b),interp(v+7,b));
+    if(wordAt(s+11)!=0 && interp(v+12,b)!=0.) uv/=interp(v+12,b);
+    ivec4 t0=ivec4(0),t1=ivec4(0),t2=ivec4(0);
+    for(uint unit=0;unit<3;unit++) {
+        if(wordAt(d+8*unit)==0) continue;
+        uint off=(unit==2 && wordAt(s+10)==0)?10u:8u;
+        vec2 coords=unit==0?uv:vec2(interp(v+off,b),interp(v+off+1,b));
+        ivec4 tex=sampleUnit(d+unit*8,coords);
+        if(unit==0) t0=tex;
+        if(unit==1) t1=tex;
+        if(unit==2) t2=tex;
+    }
+    diffuse=ivec4(0); specular=ivec4(0);
+    if(wordAt(s+12)!=0) {
+        vec3 weights=b*vec3(uintBitsToFloat(wordAt(v+1)),uintBitsToFloat(wordAt(v+14)),uintBitsToFloat(wordAt(v+27)));
+        diffuse=lightAt(t+58,weights);
+        specular=lightAt(t+59,weights);
+    }
+    ivec4 prev=ivec4(0),buf=unpack8(wordAt(s+1)),nextBuf=buf;
+    for(uint j=0;j<min(wordAt(s),6u);j++) {
+        uint stage=d+24+j*5,op=wordAt(stage+3);
+        ivec4 k=unpack8(wordAt(stage+4));
+        ivec4 arg0=operand(wordAt(stage+0),primary,t0,t1,t2,buf,k,prev);
+        if((op&4095u)==0u) prev=arg0;
+        else {
+            ivec4 arg1=operand(wordAt(stage+1),primary,t0,t1,t2,buf,k,prev);
+            if((op&4095u)==17u) prev=arg0*arg1/255;
+            else {
+                ivec4 arg2=operand(wordAt(stage+2),primary,t0,t1,t2,buf,k,prev);
+                prev.rgb=min(combine(op&15u,arg0,arg1,arg2).rgb<<((op>>8)&3u),255);
+                prev.a=min(combine((op>>4)&15u,arg0,arg1,arg2).a<<((op>>10)&3u),255);
+            }
+        }
+        buf=nextBuf;
+        if((op&4096u)!=0) nextBuf.rgb=prev.rgb;
+        if((op&8192u)!=0) nextBuf.a=prev.a;
+    }
+    if(!pass(wordAt(s+2),uint(prev.a),wordAt(s+3))) REJECT;
+#ifndef GRAPHICS
+    if(wordAt(s+16)!=0) {
+        uint sm=wordAt(s+20), ops=wordAt(s+18);
+        if(!pass(wordAt(s+17),wordAt(s+19)&sm,(depth>>24)&sm)) { stencilOp(s,ops,depth); return; }
+        if(!depthPass) { stencilOp(s,ops>>4,depth); return; }
+        stencilOp(s,ops>>8,depth);
+    }
+#endif
+    if(wordAt(s+13)!=0) {
+        float f=clamp(wordAt(s+14)!=0?1.-z:z,0.,1.)*128.;
+        uint i=min(uint(f),127u);
+        uint e=wordAt(s+27+i);
+        float weight=clamp((float((e>>13)&2047u)+float(int(e<<19)>>19)*(f-float(i)))/2047.,0.,1.);
+        prev.rgb=ivec3(mix(vec3(unpack8(wordAt(s+15)).rgb),vec3(prev.rgb),weight));
+    }
+#ifdef GRAPHICS
+    resultColor=vec4(prev)*(1./255.);
+}
+#else
+    if(wordAt(s+5)!=0) depth=(depth&~mask)|dz;
+    ivec4 dst=decode(wordAt(4),color),k=unpack8(wordAt(s+9));
+    uint cfg=wordAt(s+8);
+    ivec4 result=prev;
+    if(cfg==0x76760000u) result=(prev*prev.a+dst*(255-prev.a))/255;
+    else if(cfg!=0x01010000u) {
+        result=blend(((cfg>>16)&255u)|((cfg&7u)<<8),prev,dst,k);
+        result.a=blend((cfg>>24)|(cfg&1792u),prev,dst,k).a;
+    }
+    result=mix(dst,result,notEqual(uvec4(wordAt(s+7)) & uvec4(1,2,4,8),uvec4(0)));
+    color=encode(wordAt(4),result);
+}
+#if defined(IMPORT) || defined(EXPORT)
+layout(std430,binding=1) buffer Linear { uint pixels[2097152]; };
+#endif
+void main() {
+    if (m[2]==0u) {
+        m[8+gl_LocalInvocationIndex]=gl_LocalInvocationIndex+17u;
+        return;
+    }
+    uint x=gl_LocalInvocationID.x,y=gl_LocalInvocationID.y;
+    uint lane=morton(x,7-y),width=m[2]/8;
+    uint tile=gl_WorkGroupID.y*width+gl_WorkGroupID.x;
+    uint target=(m[3]/8-1-gl_WorkGroupID.y)*width+gl_WorkGroupID.x;
+    uint index=target*64+lane;
+#if defined(IMPORT) || defined(EXPORT)
+    uint pos=gl_GlobalInvocationID.y*m[2]+gl_GlobalInvocationID.x;
+#endif
+#ifdef IMPORT
+    uint c=readPixel(m[0],index,m[5]), z=readPixel(m[1],index,m[6]);
+    pixels[pos]=encode(0u,decode(m[4],c).abgr);
+    if(m[6]==2) z=(z<<8)|(z>>8);
+    pixels[pos+1048576u]=(z<<8)|(z>>24);
+#else
+#ifdef EXPORT
+    uint c=encode(m[4],unpack8(pixels[pos]));
+    uint z=pixels[pos+1048576u];
+    z=m[6]==2 ? z>>16 : (z>>8)|(z<<24);
+#else
+    uint start=m[8+tile],end=m[9+tile]&0x7fffffffu;
+    if(start>=end || end>4194304u) return;
+    uint c=readPixel(m[0],index,m[5]), z=readPixel(m[1],index,m[6]);
+    for(uint j=start;j<end;j++) shade(wordAt(j),ivec2(gl_GlobalInvocationID.xy),c,z);
+#endif
+    packedColor[lane]=c;
+    packedDepth[lane]=z;
+    memoryBarrierShared();
+    barrier();
+    for(uint plane=0;plane<2;plane++) {
+        uint bytes=m[5+plane], base=m[plane];
+        if(bytes==0 || bytes>4 || base>=4194304u) continue;
+        uint value=plane==0?c:z;
+        uint a=index*bytes, pos=base+(a>>2), shift=(a&3u)*8;
+        if(pos>=4194303u) continue;
+        if(bytes==2) {
+            if((lane&1u)!=0) continue;
+            uint high=plane==0?packedColor[lane+1]:packedDepth[lane+1];
+            m[pos]=(value&65535u)|(high<<16);
+        } else if(bytes==4) {
+            m[pos]=value;
+        } else {
+            uint mask=bytes==2?65535u:16777215u;
+            atomicAnd(m[pos],~(mask<<shift));
+            atomicOr(m[pos],(value&mask)<<shift);
+            if(shift+8*bytes>32) {
+                atomicAnd(m[pos+1],~(mask>>(32-shift)));
+                atomicOr(m[pos+1],(value&mask)>>(32-shift));
+            }
+        }
+    }
+#endif
+}
+#endif
