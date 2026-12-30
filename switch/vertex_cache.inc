@@ -38,9 +38,9 @@ static void select_program() {
     generation=p.generation;
 }
 
-static void shade_cached(uint32_t entry,const Vec4 *in,Vec4 *out) {
+static void shade_cached(uint32_t entry,const Vec4 *in,Vec4 *out,uint8_t *reads) {
     if(native) {
-        native(vs,in,out);
+        native(vs,in,out,reads);
         return;
     }
     other_vertices.fetch_add(1,std::memory_order_relaxed);

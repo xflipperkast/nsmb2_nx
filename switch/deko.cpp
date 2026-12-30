@@ -98,10 +98,10 @@ std::atomic<unsigned> reusedTiles{};
 std::atomic<unsigned> hardwareTris{},computeTris{};
 std::atomic<long long> gpuNs{};
 #include "textures.inc"
-static std::atomic<unsigned> specialized{}, generic{};
+static std::atomic<unsigned> specialized{}, generic{}, compactDraws{};
 #include "tev.inc"
 static std::atomic<unsigned> mergedPasses{},cleared{},noImport{},zClears{};
-static std::atomic<long long> setupNs{},drawNs{},packNs{};
+static std::atomic<long long> savedBytes{},setupNs{},drawNs{},packNs{};
 #include "graphics.inc"
 struct CachedBatch {
     std::vector<uint32_t> input;
@@ -201,7 +201,7 @@ extern "C" unsigned deko_count(bool accelerated) {
     return (accelerated ? gpuTris : cpuTris).exchange(0);
 }
 void count_cpu(unsigned n) { cpuTris += n; }
-static std::atomic<unsigned> projected{}, deferred{};
+static std::atomic<unsigned> projected{}, indexedReuse{}, deferred{};
 static std::atomic<unsigned> lightHits{},lightCalls{};
 void count_lighting(unsigned hits,unsigned calls) {
     lightHits+=hits;
@@ -213,9 +213,11 @@ void gpu_profile(FILE *f) {
             mergedPasses.exchange(0),cleared.exchange(0),zClears.exchange(0),noImport.exchange(0),
             setupNs.exchange(0)/1e6,drawNs.exchange(0)/1e6,packNs.exchange(0)/1e6);
     fprintf(f, " light_hits=%u light_total=%u",lightHits.exchange(0),lightCalls.exchange(0));
-    fprintf(f, " direct=%u generic=%u",specialized.exchange(0),generic.exchange(0));
-    fprintf(f, " projected=%u pipelined=%u",projected.exchange(0),deferred.exchange(0));
+    fprintf(f, " compact=%u direct=%u generic=%u",compactDraws.exchange(0),specialized.exchange(0),generic.exchange(0));
+    fprintf(f, " index_reuse=%u projected=%u pipelined=%u",indexedReuse.exchange(0),projected.exchange(0),deferred.exchange(0));
     fprintf(f, " gpu_ms=%.2f",gpuNs.exchange(0)/1e6);
+    fprintf(f, " decode_tiles=%u unchanged_tiles=%u",decodeTiles.exchange(0),unchangedTiles.exchange(0));
+    fprintf(f, " skipped_MB=%.2f",savedBytes.exchange(0)/1e6);
     fprintf(f, " sampled=%u decoded=%u",sampledDraws.exchange(0),decodedTextures.exchange(0));
     fprintf(f, " graphics=%u compute=%u",hardwareTris.exchange(0),computeTris.exchange(0));
     fprintf(f, " reused=%u tiles=%u", reused.exchange(0),reusedTiles.exchange(0));
@@ -236,6 +238,7 @@ struct PendingDraw {
 };
 static PendingDraw pending{};
 
+void count_indexed(unsigned n) { indexedReuse+=n; }
 void count_projected(unsigned n) { projected+=n; }
 
 void finish_draw() {
@@ -309,14 +312,10 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     // Reserve the usual output offsets even when the initial pixels can
     // be reconstructed with a hardware clear. Do not upload those planes.
     auto planes=clear_planes(words);
-    if(planes) {
-        memcpy(p,words.data(),words[0]*4);
-        if(!(planes&1)) memcpy(p+words[0],words.data()+words[0],cb);
-        if(db && !(planes&2)) memcpy(p+words[1],words.data()+words[1],db);
-        size_t tail=words[0]+(cb+db)/4;
-        memcpy(p+tail,words.data()+tail,(words.size()-tail)*4);
-    } else memcpy(p, words.data(), words.size() * sizeof(uint32_t));
-    if(!words[7] && cacheable && recent) restore_tiles(*recent,words,records,p);
+    if(!words[7]) {
+        memcpy(p,words.data(),words.size()*sizeof(uint32_t));
+        if(cacheable && recent) restore_tiles(*recent,words,records,p);
+    }
 
     g.cmd.clear();
     g.cmd.addMemory(g.commands, 0, g.commands.getSize());

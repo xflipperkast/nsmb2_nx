@@ -56,11 +56,11 @@ $(OUT)/src/%.o: src/%.cpp $(PATCHED)/stamp
 	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -c $< -o $@
 $(OUT)/native.cpp: $(RT)/src/video/shader.cpp switch/native_shader.py extracted/nsmb2-eur/code.bin extracted/NSMB2-EUR.cxi | $(OUT)
 	python3 switch/native_shader.py $< $@ extracted/nsmb2-eur/code.bin extracted/NSMB2-EUR.cxi
-$(OUT)/native.o: $(OUT)/native.cpp
+$(OUT)/native.o: $(OUT)/native.cpp switch/skin.inc
 	$(CXX) $(CXXFLAGS) -O3 -fno-math-errno -I$(RT)/src/video -c $< -o $@
 .PHONY: test-shaders
 test-shaders: $(OUT)/native.cpp
-	g++ -O2 -ffp-contract=off -fno-math-errno -std=c++20 -I$(OUT) -I$(RT)/src -I$(RT)/src/video switch/test_shader.cpp $(RT)/src/video/shader.cpp -o $(OUT)/test-shaders
+	g++ -O2 -ffp-contract=off -fno-math-errno -std=c++20 -Iswitch -I$(OUT) -I$(RT)/src -I$(RT)/src/video switch/test_shader.cpp $(RT)/src/video/shader.cpp -o $(OUT)/test-shaders
 	$(OUT)/test-shaders
 $(OUT)/nsmb2.elf: $(addprefix $(OUT)/,switch/runtime.o switch/display.o switch/deko.o src/shared_font.o src/save_storage.o native.o) $(MEDIA) $(OUT)/main.o $(OUT)/arm_ops.o $(KERNEL) $(GAME) | $(OUT)
 	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -specs=$(NX)/switch.specs -Wl,--gc-sections $^ -L$(NX)/lib -ldeko3d -lnx -lm -o $@
@@ -95,7 +95,7 @@ $(OUT)/raster.cpp $(OUT)/gsp.cpp $(OUT)/pica.cpp $(OUT)/transfer.cpp &: switch/p
 $(OUT)/video/transfer.o: $(OUT)/transfer.cpp switch/transfer.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
-$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc switch/geometry.inc
+$(OUT)/video/pica.o: $(OUT)/pica.cpp switch/vertex_cache.inc switch/vertex_feed.inc switch/model_output.inc switch/geometry.inc
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -O3 -I$(RT)/src/video -c $< -o $@
 $(OUT)/raster.o: $(OUT)/raster.cpp switch/tiles.inc

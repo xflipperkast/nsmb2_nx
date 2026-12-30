@@ -115,6 +115,65 @@ struct LightingCache {
     }
 };
 
+// The caller freezes packet offsets before releasing the workers. Each
+// slice owns its triangle records, vertex indices and lighting cache.
+struct PackJob {
+    const State *source;
+    const Triangle *triangles;
+    unsigned count,geometry,first,state,textures,vp;
+    unsigned duplicates=0,lightHits=0,lightCalls=0,projected=0;
+    bool valid=false;
+    bool write(std::vector<uint32_t> &words) {
+        struct Seen { const ScreenVertex *src; uint32_t id; };
+        Seen seen[128]{};
+        LightingCache lighting;
+        auto &st=*source;
+        for(unsigned i=0;i<count;i++) {
+            const auto &t=triangles[i];
+            unsigned base=geometry+i*(st.lighting?54:48);
+            auto index=words.data()+words[7]+3*(first+i);
+            auto dst=words.data()+base;
+            dst[0]=state; dst[1]=textures;
+            dst[2]=t.area?0:vp;
+            if(i && !(i%128)) memset(seen,0,sizeof seen);
+            if(!t.area) {
+                for(unsigned j=0;j<3;j++) {
+                    const auto &v=t.v[j];
+                    uint32_t bits[3];
+                    memcpy(bits,&v,sizeof bits);
+                    auto &prev=seen[(bits[0]*0x9e3779b9u+bits[1]*0x85ebca6bu+bits[2]*0xc2b2ae35u)>>25];
+                    if(prev.src && !memcmp(prev.src,&v,st.lighting?sizeof(v):15*sizeof(float))) {
+                        index[j]=prev.id;
+                        ++duplicates;
+                        continue;
+                    }
+                    index[j]=(base<<2)|j;
+                    prev={&v,index[j]};
+                    memcpy(dst+3+15*j,&v,15*sizeof(float));
+                    if(st.lighting) {
+                        // Raw quaternion and view are already before perspective division.
+                        lightHits+=lighting.lookup(v,dst[48+2*j],dst[49+2*j],st,true);
+                        ++lightCalls;
+                    }
+                }
+                projected+=3;
+            } else {
+                for(unsigned j=0;j<3;j++) {
+                    if(std::abs(t.x[j])>16000 || std::abs(t.y[j])>16000) return false;
+                    index[j]=(base<<2)|j;
+                    dst[3+j]=uint16_t(t.x[j]) | (uint32_t(uint16_t(t.y[j]))<<16);
+                    memcpy(dst+6+13*j,&t.v[j].z,13*sizeof(float));
+                    if(st.lighting) {
+                        lightHits+=lighting.lookup(t.v[j],dst[45+2*j],dst[46+2*j],st);
+                        ++lightCalls;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 static bool submit_tiles(size_t first, size_t end,const State *z) {
     const auto &s=batch[first].st;
     unsigned pixels=s.width*s.height;
@@ -127,8 +186,8 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     unsigned count=pixels/64;
     // Keep an upper bound on render target storage and command list size.
     bool hardware=cb && s.width<=1024 && s.height<=1024 && end-first<=1024;
-    static Words vertices;
-    vertices.clear();
+    static std::vector<PackJob> jobs;
+    jobs.clear();
     if(hardware) count=0;
     tiles.resize(count);
     for (auto &tile:tiles) tile.clear();
@@ -149,7 +208,7 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     words[4]=s.color_format; words[5]=cb ? s.color_bpp : 0;
     words[6]=db ? z->depth_bpp : 0;
     std::map<std::pair<const void *,unsigned>,unsigned> uploads;
-    unsigned tris=0,projected=0,lightHits=0,lightCalls=0;
+    unsigned duplicates=0,tris=0,projected=0,lightHits=0,lightCalls=0;
     for (size_t i=first;i<end;++i) {
         auto &d=batch[i];
         if(!hardware) project_fallback(d);
@@ -173,7 +232,7 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
                 if (!pos) {
                     ::sync_source(t.data,t.bytes);
                     pos=copy(t.data,t.bytes);
-                    records.insert(records.end(),{pos,unsigned(words.size()),0,0});
+                    records.insert(records.end(),{pos,unsigned(words.size()),0,t.addr});
                 }
                 offset=pos;
             }
@@ -194,50 +253,31 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
         }
         if(hardware && st.tev_count==6)
             words[state]|=ui_combiner(words.data()+textures+24)<<8;
+        // Low ten bits retain stage count and UI mode. The rest are flat
+        // fragment inputs, shared by every pixel of a primitive.
+        if(hardware) {
+            unsigned mask=unsigned(descriptors[0][0]!=0) |
+                          (unsigned(descriptors[1][0]!=0)<<1) |
+                          (unsigned(descriptors[2][0]!=0)<<2);
+            unsigned flags=mask | ((words[state+2]&7)<<3) | ((words[state+3]&255)<<6)
+                | (unsigned(st.fog)<<14) | (unsigned(st.scissor==1)<<15)
+                | (unsigned(st.wbuffer)<<16) | (unsigned(st.tex0_projected)<<17)
+                | (unsigned(st.tex2_uses_tex1)<<18) | (unsigned(st.lighting)<<19);
+            words[state]|=flags<<10;
+        }
         float viewport[]={st.half_w,st.half_h,st.vx,st.vy,st.depth_scale,st.depth_offset};
         unsigned vp=hardware ? copy(viewport,sizeof viewport) : 0;
         unsigned geometry=words.size();
-        LightingCache lighting;
-        // Only the fallback consumes edge equations and bounding boxes.
-        unsigned stride=st.lighting ? 53 : 47;
         if(hardware) {
+            unsigned stride=st.lighting ? 54 : 48;
             if(d.tris.size()>(0x400000-std::min(geometry,0x400000u))/stride) return false;
             words.resize(geometry+d.tris.size()*stride);
-        }
-        unsigned next=geometry;
-        for (auto &t:d.tris) {
-            if(hardware) {
-                unsigned base=next;
-                next+=stride;
-                auto dst=words.data()+base;
-                dst[0]=state; dst[1]=textures;
-                if(!t.area) {
-                    for(unsigned j=0;j<3;j++) {
-                        memcpy(dst+2+15*j,&t.v[j],15*sizeof(float));
-                        if(st.lighting) {
-                            // Raw quaternion and view are already before perspective division.
-                            auto &v=t.v[j];
-                            lightHits+=lighting.lookup(v,dst[47+2*j],dst[48+2*j],st,true);
-                            ++lightCalls;
-                        }
-                    }
-                    vertices.insert(vertices.end(),{base|0x80000000u,vp,0,0});
-                    projected+=3;
-                } else {
-                    vertices.push_back(base);
-                    for(unsigned j=0;j<3;j++) {
-                        if(std::abs(t.x[j])>16000 || std::abs(t.y[j])>16000) return false;
-                        vertices.push_back(uint16_t(t.x[j]) | (uint32_t(uint16_t(t.y[j]))<<16));
-                        memcpy(dst+2+13*j,&t.v[j].z,13*sizeof(float));
-                        if(st.lighting) {
-                            lightHits+=lighting.lookup(t.v[j],dst[41+2*j],dst[42+2*j],st);
-                            ++lightCalls;
-                        }
-                    }
-                }
-                ++tris;
-                continue;
+            for(unsigned k=0;k<d.tris.size();k+=128) {
+                unsigned length=std::min(128u,unsigned(d.tris.size())-k);
+                jobs.push_back({&st,d.tris.data()+k,length,geometry+k*stride,tris+k,state,textures,vp});
             }
+            tris+=d.tris.size();
+        } else for(auto &t:d.tris) {
             unsigned base=words.size();
             words.insert(words.end(),{state,textures,std::bit_cast<uint32_t>(1.f/float(t.area))});
             for (int j=0;j<3;++j) {
@@ -290,10 +330,24 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     words[8+count]=words.size();
     if(hardware) {
         words[7]=words.size();
-        words.insert(words.end(),vertices.begin(),vertices.end());
+        if(words.size()+size_t(tris)*3>0x400000) return false;
+        words.resize(words.size()+tris*3);
+        auto pack=[&](size_t a,size_t b) {
+            for(;a<b;a++) jobs[a].valid=jobs[a].write(words);
+        };
+        if(tris>=384 && jobs.size()>=3) ::pack_parallel(jobs.size(),pack);
+        else pack(0,jobs.size());
+        for(const auto &job:jobs) {
+            if(!job.valid) return false;
+            lightHits+=job.lightHits;
+            lightCalls+=job.lightCalls;
+            projected+=job.projected;
+            duplicates+=job.duplicates;
+        }
     }
     if (words.size()>0x400000) return false;
     if(lightCalls) ::count_lighting(lightHits,lightCalls);
+    if(duplicates) ::count_indexed(duplicates);
     if(projected) ::count_projected(projected);
     return ::dispatch_tiles(words,records,s.color,cb,depth,db,tris);
 }

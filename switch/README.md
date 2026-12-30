@@ -30,9 +30,9 @@ The build checks the code image hash, compiles the vertex, fragment and compute 
 
 ## Native vertex programs
 
-`native_shader.py` reads the DVLB libraries in the local executable and CXI. It resolves shader calls, branch targets, and return addresses ahead of time. GCC specializes Clockwork's arithmetic for each instruction and swizzle. The 12 libraries in the European release supply 22 entry points. The resulting C++ stays in the build directory.
+`native_shader.py` reads the DVLB libraries in the local executable and CXI. It resolves shader calls, branch targets, and return addresses ahead of time. The generator decodes arithmetic operands, source swizzles and destination masks ahead of time. It emits named scalar temporaries so the AArch64 compiler can remove dead components and keep intermediate values in registers. A masked instruction reads all operands before writing its destination, including when a source and destination overlap. Dot products keep their original order with contraction disabled. The 12 libraries in the European release supply 22 entry points. The resulting C++ stays in the build directory.
 
-At draw time the backend checks the uploaded instructions, swizzle table and entry point. A match runs native AArch64 code with the current uniforms. Other programs use the NEON interpreter and vertex cache. Both paths run on the CPU. Native batches with at least 512 input references and 256 unique vertices use the calling thread and two workers. The workers read the latched uniforms and write disjoint output slices. Assembly starts after all slices complete. The guest shuts down before the worker threads are joined.
+At draw time the backend checks the uploaded instructions, swizzle table and entry point. A match runs native AArch64 code with the current uniforms. Other programs use the NEON interpreter and vertex cache. Both paths run on the CPU. Native batches on a cache miss with 256 or more unique vertices and either indexed input or at least 512 references use the calling thread and two workers. The workers read the latched uniforms and write disjoint output slices. Assembly starts after all slices complete. The guest shuts down before the worker threads are joined.
 
 Run the following checks from the repository root in Ubuntu with g++ installed.
 
@@ -93,21 +93,154 @@ The hardware run in `dist/diagnostics/fps-direct.log` measures upper-screen buff
 
 | Scene | Samples | Updates/s | Vertex ms/update | GPU ms/update |
 | --- | --- | --- | --- | --- |
-| Title | 7?10 | 17.6?18.0 | 21.7?22.0 | 16.4?17.1 |
-| Flight | 18?20 | 39.8?40.4 | 10.9?12.1 | 3.4 |
-| Busy ground scene | 25?32 | 13.0?13.2 | 40.9?41.5 | 7.8?8.1 |
-| World 1 map | 42?48 | 11.0?11.4 | 36?40 | 29?30 |
-| Start of 1-1 | 52?57 | 22.2 | 5.6?5.8 | 24.1?24.6 |
-| Movement near the first blocks | 58?59 | 19.8?21.0 | 6.3?7.4 | 24.4?27.0 |
+| Title | 7 to 10 | 17.6 to 18.0 | 21.7 to 22.0 | 16.4 to 17.1 |
+| Flight | 18 to 20 | 39.8 to 40.4 | 10.9 to 12.1 | 3.4 |
+| Busy ground scene | 25 to 32 | 13.0 to 13.2 | 40.9 to 41.5 | 7.8 to 8.1 |
+| World 1 map | 42 to 48 | 11.0 to 11.4 | 36 to 40 | 29 to 30 |
+| Start of 1-1 | 52 to 57 | 22.2 | 5.6 to 5.8 | 24.1 to 24.6 |
+| Movement near the first blocks | 58 to 59 | 19.8 to 21.0 | 6.3 to 7.4 | 24.4 to 27.0 |
 
-The mesh cache checks the native function, input and output mapping, uniform state and ordered input attribute bytes. It stores transformed vertices for large draws with 64 to 2048 unique vertices. The `vertex_reuse` counter counts skipped native shader calls. The busy ground sequence reused completed packets but showed no mesh hits in samples 25?32. The CPU still prepared both packets. On the map, sample 43 reused 41,510 vertices and ran 1,554,562 native calls with zero new texture decodes. At the castle the fence wait alone exceeded the 16.7 ms frame budget. All 59 samples used hardware rasterization and native vertex programs.
+That build checked the native function, input and output mapping, full uniform state and ordered input attribute bytes for draws with 64 to 2048 unique vertices. The `vertex_reuse` counter counts skipped native shader calls. The busy ground sequence reused completed packets but showed no mesh hits in samples 25 to 32. The CPU still prepared both packets. On the map, sample 43 reused 41,510 vertices and ran 1,554,562 native calls with zero new texture decodes. At the castle the fence wait alone exceeded the 16.7 ms frame budget. All 59 samples used hardware rasterization and native vertex programs.
 
 ## CPU vertex changes
 
 The native vertex programs use ordinary multiplication first. The Switch checks the thread's floating-point invalid-operation flag around each call. If raised, it clears the output and replays the vertex with PICA multiplication rules, including zero times infinity. The host test also exercises retries with the flag already set. All generated native calls require zero-initialized output registers.
 
-The mesh cache hashes the complete input key, including packed attributes. It checks full equality before returning a hit. Indexed native draws enter the unique-vertex path at 96 indices and other draws at 512. Native programs write directly into the selected cache slot. Complete triangle lists use references to that storage, preserving partial lists across draws. The normal viewport rejects outside triangles and queues fully inside triangles before copying into the polygon clipper.
+The initial mesh cache hashed the complete input key, including packed attributes. It checks full equality before returning a hit. Indexed native draws enter the unique-vertex path at 96 indices and other draws at 512. Native programs write directly into the selected cache slot. Complete triangle lists use references to that storage, preserving partial lists across draws. The normal viewport rejects outside triangles and queues fully inside triangles before copying into the polygon clipper.
+
+In `dist/diagnostics/fps-vertex.log`, the title (samples 8 to 9) reached 19.4 to 20.0 upper-screen changes per second. Samples 18 to 19 reached 41.6 in flight. Samples 25 to 30 recorded 13.8 to 14.0 on the busy ground sequence with 35.9 to 36.9 ms of vertex processing. Samples 41 to 47 recorded 11.6 to 11.8 on the map with 32.6 to 34.5 ms of vertex processing. Ground samples had no mesh hits. Map sample 42 reused 52,190 vertices and ran 1,616,438 native calls. These are combined changes and the individual contributions are unknown.
 
 The packaged NRO matches the tested copy on the Switch. A second build produced the same ELF but differed by eight bytes in compiled fragment shaders.
+
+## Parallel lighting and packet generation
+
+The [reference project's settings](https://github.com/starboard-nx/nsmb2-switch/tree/main/kit/config-defaults) suggested trying graphics workers and earlier submission. This implementation uses the same three CPU lanes as the vertex programs. The submitting lane reserves all offsets before the workers start. Each job processes up to 128 consecutive triangles from a single draw and owns its lighting cache. Packets below 384 triangles stay on one lane. Workers write disjoint ranges directly into the final packet, preserving primitive order. The host test compares serial and parallel bytes for lit and unlit triangles with both projection paths.
+
+When the color target changes, the renderer submits the preceding group before shading vertices for the new target. Reads of overlapping guest buffers still resolve pending writes. The existing `pipelined` counter only counts arrivals at dispatch with an outstanding job. A dependency may resolve that job earlier. A zero count provides no evidence of overlap. The changes were measured together.
+
+Compare `dist/diagnostics/fps-vertex.log` and `dist/diagnostics/fps-workers.log`. Samples 25 to 30 in both logs averaged 13.87 and 16.06 upper-screen changes per second on the busy ground sequence. The raster timer fell from 29.36 to 20.50 ms per change while the GPU stayed near 8 ms. The stationary map averaged 11.75 and 12.25 changes per second (prior samples 41 to 44 and new samples 40 to 43). Samples 49 to 52 near the castle stayed around 22.3. The next two samples during movement measured 21.6 and 20.8. The level still spent roughly 25 ms waiting for GPU completion.
+
+## Native model reuse and clipping
+
+Each generated AArch64 shader records the floating-point registers it reads, including dynamically indexed bone matrices. Each worker writes its own 128-byte row. The renderer combines the rows after all workers return. Both paths of a retried vertex contribute to the record. Only registers read on the cached execution need to match because a branch or indirect lookup must read its inputs before it can change which registers it uses. Boolean and integer uniforms, the native program, mappings, and packed vertex attributes must still match exactly. A hash only filters candidates.
+
+The cache keeps up to 256 transformed draws with 32 to 16,384 unique vertices each and at most 131,072 live vertices overall. The `mesh_miss` counter measures vertices transformed on a cache miss. The `small` counter covers vertices from the short draw path. Cached vertices retain their seven clip bits. On the standard viewport each list, strip or fan can reject fully outside primitives before assembling them, queue inside primitives directly and pass partial intersections through the polygon clipper. A continued strip or fan uses the original assembler.
+
+The table compares the prior `fps-workers.log` run with `fps-mesh.log` on the Switch. Samples refer to five-second intervals. The vertex timer includes shading and primitive assembly.
+
+| Scene | Previous samples | New samples | Vertex ms before / after | Upper-screen changes per second before / after |
+| --- | --- | --- | --- | --- |
+| Title | 8 to 12 | 8 to 12 | 15.30 / 9.68 | 19.59 / 22.59 |
+| Busy ground sequence | 25 to 29 | 24 to 28 | 35.34 / 29.60 | 16.08 / 17.60 |
+| Stationary map | 40 to 43 | 37 to 40 | 33.46 / 16.97 | 12.25 / 15.35 |
+| Start of 1-1 | 49 to 51 | 47 to 49 | 5.38 / 4.63 | 22.33 / 22.80 |
+
+Native vertex calls per map update fell from 27,608 to 6,689. The GPU wait remained near 30 ms. Moving samples 52 and 53 reached 20.4 and 19.6 changes per second. The camera moved farther than in the prior test, so the two moving runs cover different geometry. The test NRO matched the copy read back from hardware. The separate verification build matched the ELF with the same eight bytes of shader package differences observed previously.
+
+## Sampler uploads and fragment inputs
+
+For sampler draws, only newly decoded images need their compressed texture data on the GPU. The CPU still checks the full bytes and holds an exact packet for reuse. Uploads skip cached texture ranges of at least 1 KiB after collecting all decode inputs. A failed sampler setup restores the full upload path. The `skipped_MB` counter reports omitted texture copies. The packet size counter `MB` still includes them.
+
+The vertex shader passes the initial combiner color and packed flags to specialized fragment programs without interpolation. The lower ten bits of the original state word still select the stage count and UI mode. Consecutive draws reuse matching sampler, blend, write mask, depth, stencil and scissor bindings. Draw order stays unchanged.
+
+Run `python3 switch/test_draw_flags.py OUT` with ModernGL, substituting the build directory containing `SAMPLERS.glsl` and the generated `tev*.frag` files. It compares color and depth against the general sampler path across 1,024 random states per program.
+
+## Incremental texture decoding
+
+A guest address identifies a candidate for updating a decoded image. Reuse requires the same dimensions, format and source size. The previous packet must have completed and no draw in the current packet may reference that slot. The decoder compares the full Morton-ordered bytes of each 8 by 8 tile before skipping it. `decode_tiles` and `unchanged_tiles` count dispatched and skipped tiles on image misses. A complete image hit increments neither. Uncompressed formats now fetch directly from the tile offset. ETC and ETC1A4 retain their block decoder.
+
+The optional ModernGL test `python3 switch/test_decode.py` compares the fast path against the original texture reader for all 14 formats and 28,672 pixels. The C++ tests also change individual bytes in the first, interior and final tiles to check update positions and Y inversion.
+
+## Switch results for the texture changes
+
+Compare `dist/diagnostics/fps-mesh.log` and `dist/diagnostics/fps-delta.log` at the same sample numbers. The intermediate `fps-flat.log` build included upload and shader changes without incremental decoding.
+
+| Scene | Samples | Previous updates/s | New updates/s | Previous GPU ms | New GPU ms |
+| --- | --- | --- | --- | --- | --- |
+| Title | 8 to 12 | 22.59 | 23.11 | 16.76 | 16.57 |
+| Busy ground sequence | 24 to 28 | 17.60 | 17.55 | 7.92 | 7.81 |
+| Stationary map | 37 to 40 | 15.35 | 15.25 | 29.26 | 29.21 |
+| Start of 1-1 | 47 to 51 | 22.67 | 25.68 | 24.03 | 18.98 |
+
+The intermediate build reached 23.07 at the castle. In the final build GPU setup time there averaged 2.22 ms per update, down from 6.27 ms. Sample 49 dispatched 2,334 tile decodes and left 1,554,162 tiles unchanged. Samples 52 and 54 included jumps and measured 25.0 and 24.4 updates per second. Samples 55 and 56 include the pause menu. The short jumps do not establish a sustained rate for a full course. The map and cinematic did not show a meaningful gain. The map spent 23.76 ms per update in GPU draws and the cinematic spent 30.15 ms processing vertices.
+
+The distributed NRO matched the hardware download by SHA-256. A second build produced the same ELF. The packaged shaders differed in eight bytes across SAMPLERS.dksh and tev.bin.
+
+## Indexed draws and CPU vertex inputs
+
+Each CPU worker maps attributes to input registers once per range. Fixed inputs and default components stay in place between vertices. The host test compares all four source types and all component counts against the original loader, including duplicate register assignments.
+
+The deko3d path uses 32-bit indices. Each index encodes a triangle payload word offset and a two-bit corner number. Within each 128-triangle packing job, the renderer reuses an earlier raw corner only after comparing all 15 input floats, plus seven lighting inputs when enabled. Clipped corners retain their own coordinates. The index_reuse counter counts skipped corner writes and excludes them from the lighting lookup counters.
+
+Compare the same sample numbers in fps-delta.log and fps-index.log in dist/diagnostics. These are five-second upper-screen update rates from one Switch run per build.
+
+| Scene | Samples | Previous updates/s | Indexed updates/s | Previous CPU vertex ms | Indexed CPU vertex ms |
+| --- | --- | --- | --- | --- | --- |
+| Title | 8 to 12 | 23.11 | 23.34 | 9.27 | 8.73 |
+| Busy ground sequence | 24 to 28 | 17.55 | 18.51 | 30.15 | 27.26 |
+| Stationary map | 37 to 40 | 15.25 | 15.29 | 17.22 | 17.02 |
+| Start of 1-1 | 47 to 51 | 25.68 | 25.83 | 4.90 | 4.64 |
+
+Only the ground sequence shows a clear improvement. GPU draw time on the map averaged 24.05 ms. The two changes were measured together, so the results do not isolate their individual effects.
+
+## Shorter fragment programs
+
+Each of the 75 known combiner signatures has two programs. The second half of tev.bin omits fog and exclusion clipping. The vertex shader passes up to six packed material colors without interpolation, removing fragment storage reads in that path. Rectangle inclusion still uses the hardware scissor. The compact counter counts draws using a shorter program and is included in direct. The general sampler path still handles unknown signatures.
+
+Compare dist/diagnostics/fps-index.log and fps-compact.log. Each row uses stationary or matching cinematic samples from one hardware run per build. Rates count upper-screen updates. Draw times exclude import and export.
+
+| Scene | Previous samples | New samples | Previous updates/s | New updates/s | Previous GPU draw ms | New GPU draw ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 12 | 8 to 12 | 23.34 | 23.80 | 12.94 | 12.42 |
+| Busy ground sequence | 24 to 28 | 25 to 29 | 18.51 | 18.55 | 6.79 | 6.33 |
+| Stationary map | 37 to 40 | 38 to 41 | 15.29 | 15.55 | 24.05 | 23.54 |
+| Start of 1-1 | 47 to 51 | 50 to 54 | 25.83 | 26.43 | 13.74 | 13.11 |
+
+GPU drawing improved in all four samples. Ground CPU vertex time remained high at 27.58 ms. On the map, the GPU took 28.49 ms including setup and export. The 1-1 measurements cover the castle area only. A second build produced the same ELF with 15 differing bytes in the compiled tev.bin bundle.
+
+## Direct ARM64 vertex arithmetic
+
+The largest fast vertex function in the Switch ELF dropped from 26,708 to 13,728 bytes. This build retains the original mesh cache. The intermediate fps-chain.log experiment with a larger indexed cache is excluded. Compare dist/diagnostics/fps-compact.log with fps-direct.log. The title comparison stops before direct sample 11, where the accumulated timers covered roughly twice the reported interval.
+
+| Scene | Previous samples | Direct samples | Previous updates/s | Direct updates/s | Previous vertex ms | Direct vertex ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 24.13 | 24.32 | 8.20 | 6.58 |
+| Busy ground sequence | 25 to 29 | 24 to 28 | 18.55 | 20.28 | 27.58 | 23.39 |
+| Stationary map | 38 to 41 | 36 to 39 | 15.55 | 15.95 | 16.47 | 15.03 |
+| Start of 1-1 | 50 to 54 | 47 to 51 | 26.43 | 26.87 | 4.60 | 4.07 |
+
+The ground sequence averaged 25,330 native vertex calls per update before and 25,309 after. The lookup_ms and shade_ms timers are subsets of vertex time. On the ground they averaged 2.71 ms for matching and 13.43 ms for batch buffer setup, input loading, shader execution, output mapping and clip masks. The remaining vertex time includes index collection, primitive assembly and the small draw path. GPU time on the map averaged 28.55 ms.
+
+## Model shader decompilation
+
+Run `python3 switch/decompile_model.py` from the repository root with the local European CXI and switch/tev.txt present. The tool writes instruction-addressed pseudocode for 19 model shader routines to build/decompiled/model.pseudo. The material listing in build/decompiled/materials.pseudo reconstructs 75 combiner configurations from observed render state. These are rendering routines and expressions. They do not reconstruct level logic or the original C++ source.
+
+The temporary Switch probe counted CPU vertex calls and submitted GPU triangles by program. In fps-probe.log sample 25, entry 427 with flags 0xa683 accounted for 68% of recorded calls. It blends positions and normals using the bone palette and calculates two texture coordinates. In map sample 36, entry 433 with flags 0x8285 accounted for 78%. It uses a rigid transform and one texture coordinate. The shader generator specializes nine observed flag combinations at compile time. Other flags use dynamic branches. Shader selection checks the uploaded instructions and descriptors before matching the entry point and flags.
+
+Compact material 113 covered 59% of submitted triangles in map sample 36. Materials 105 and 106 covered 78% and 61% in ground sample 25 and castle sample 45 respectively. These counts measure triangle volume, not time. The three compact programs combine only the live color channels. Multiplication keeps the original integer truncation at each stage. The optional --lit argument to test_draw_flags.py checks these three materials against the general sampler and verifies the division identity over all 65,026 possible product values.
+
+Compare five-second samples in dist/diagnostics/fps-direct.log and fps-model.log. The build combines the vertex and material changes. Each scene is from one hardware run per build.
+
+| Scene | Previous samples | New samples | Previous updates/s | New updates/s | Previous GPU draw ms | New GPU draw ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 24.32 | 24.25 | 12.42 | 12.43 |
+| Ground sequence | 24 to 28 | 24 to 28 | 20.28 | 21.04 | 6.39 | 5.13 |
+| Stationary map | 36 to 39 | 35 to 38 | 15.95 | 19.85 | 23.52 | 12.74 |
+| Start of 1-1 | 47 to 51 | 45 to 49 | 26.87 | 26.79 | 13.11 | 13.03 |
+
+## Compact shader arithmetic and sparse texture uploads
+
+All compact shaders use a multiply and shift for division by 255 when operands are bounded to 8-bit channels. A sum of a product and an integer uses division on the product first. A weighted blend divides only after summing the products. This retains the PICA stage rounding. Use --compact with test_draw_flags.py to compare all 75 compact shaders with the general sampler. The original TEV expression generator remains the reference for decompilation.
+
+On sparse updates, the texture decoder now requests only the changed Morton tiles for staging. The upload merges overlapping intervals for shared sources and retains full copies for dense changes, small textures and sampler fallback. The host packet still contains complete input bytes. Compare fps-model.log and fps-range.log for this step. The two changes were measured together.
+
+| Scene | Previous samples | New samples | Previous updates/s | New updates/s | Previous GPU draw ms | New GPU draw ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Title | 8 to 10 | 8 to 10 | 24.25 | 30.77 | 12.43 | 2.54 |
+| Ground sequence | 24 to 28 | 22 to 25 | 21.04 | 23.14 | 5.13 | 1.66 |
+| Stationary map | 35 to 38 | 32 to 35 | 19.85 | 23.14 | 12.74 | 4.65 |
+| Start of 1-1 | 45 to 49 | 42 to 46 | 26.79 | 36.51 | 13.03 | 2.93 |
+
+At the castle, GPU processing including import and export fell from 18.02 to 7.59 ms. The upload timer fell from 5.01 to 4.78 ms. CPU vertex time rose from 4.13 to 4.54 ms. Ground vertex time remained high at 21.60 ms. These are brief scene measurements, not sustained full-level results. The packaged NRO matched the hardware download. A second build produced the same ELF with 12 differing bytes in the compiled tev.bin bundle.
 
 Audio output is muted. Multiplayer is unsupported. Lighting is approximate and some transitions may show banding. Setup prompts repeated on restart and the file menu showed no saved 1-1 clear. Do not rely on progress persisting after exiting.

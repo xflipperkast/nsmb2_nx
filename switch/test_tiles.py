@@ -13,9 +13,11 @@ combiner = tiles[tiles.index("static unsigned ui_combiner"):tiles.index("static 
 textures = Path("switch/textures.inc").read_text()
 entries = textures[textures.index("    struct Entry"):textures.index("    static unsigned used")]
 lookup = textures[textures.index("            uint32_t key=len;"):textures.index("            unsigned stride=")]
-pending = src[src.index("struct PendingDraw"):src.index("void count_projected")]
+pending = src[src.index("struct PendingDraw"):src.index("void count_indexed")]
 sync = src[src.index("void sync_source"):src.index("bool dispatch_tiles")]
 video = Path("build/upstream/clockwork-master/runtime/src/video")
+reference = (video / "pica.cpp").read_text()
+reader = reference[reference.index("    void read(uint32_t index, Vec4"):reference.index("// ---- vertex shading")]
 raster_src = (video / "raster.cpp").read_text()
 internal = (video / "internal.h").read_text()
 semantics = internal[internal.index("enum Semantic"):internal.index("// Vertex shader program")]
@@ -26,6 +28,7 @@ raw = tiles[tiles.index("static void queue_projection"):tiles.index("// The ligh
 test = r"""
 #include <algorithm>
 #include <bit>
+#include <thread>
 #include <cmath>
 #include <cassert>
 #include <vector>
@@ -78,14 +81,40 @@ void test_dependencies() {
 
 """ + Path("switch/graphics.inc").read_text().split("// Render in the PICA")[0] + r"""
 namespace mesh_test {
-struct Vec4 { float v[4]; };
+struct Vec4 { float v[4]; float &operator[](unsigned i){return v[i];} };
 struct Vertex { Vec4 pos; };
 struct { Vec4 f[96]; unsigned char i[4][4]; unsigned short b; } vs;
 struct OutputMap { unsigned char src[28],dst[28],used; };
+struct AttrSource { unsigned char *data; unsigned stride,type,count; };
+extern Vec4 fixed_attr[12];
+unsigned load16(const uint8_t *p){return unsigned(p[0])|(unsigned(p[1])<<8);}
 struct VertexLoader {
-    struct Attr { unsigned char *data; unsigned stride,type,count; } attrs[12];
+    AttrSource attrs[12];
     unsigned attr_count,fixed_mask;
-};
+""" + reader + r"""
+#include "vertex_feed.inc"
+void check_feed() {
+    unsigned char data[256];
+    for(unsigned i=0;i<256;i++) data[i]=i*137;
+    for(unsigned type=0;type<4;type++) for(unsigned width=1;width<=4;width++) {
+        VertexLoader l{};
+        l.attr_count=4;
+        l.fixed_mask=2;
+        l.attrs[0]=l.attrs[1]=l.attrs[3]={data+1,19,type,width};
+        fixed_attr[1].v[1]=3;
+        for(unsigned map:{0x3210u,0x3000u,0x0001u,0x3f01u}) {
+            VertexFeed feed(l,4,map);
+            for(unsigned k=0;k<12;k++) {
+                Vec4 attrs[16]{},expected[16]{};
+                l.read(k,attrs);
+                for(unsigned j=0;j<4;j++) expected[(map>>(4*j))&15]=attrs[j];
+                feed.read(k);
+                assert(!memcmp(expected,feed.in,sizeof expected));
+            }
+        }
+        fixed_attr[1]={};
+    }
+}
 enum { VS_INPUT_CONFIG,VS_INPUT_MAP_LO,VS_INPUT_MAP_HI };
 unsigned regs[3],native;
 Vec4 fixed_attr[12];
@@ -106,6 +135,11 @@ void check() {
         auto slot=match_mesh(l,m,indices);
         assert(slot && slot->vertices.empty());
         slot->vertices.resize(64);
+        uint8_t reads[3][128]{};
+        reads[2][95]=1;
+        reads[1][5]=1;
+        reads[0][0]=1;
+        slot->record(reads);
         assert(match_mesh(l,m,indices)->vertices.size()==64);
     };
     miss();
@@ -114,16 +148,48 @@ void check() {
     data[254]=9; miss();
     std::swap(indices[0],indices.back()); miss();
     native++; miss();
+    vs.f[94].v[3]=1;
+    assert(match_mesh(l,m,indices)->vertices.size()==64);
     vs.f[95].v[3]=1; miss();
+    vs.f[5].v[1]=1; miss();
+    vs.f[0].v[2]=1; miss();
+    vs.f[0].v[2]=0;
+    assert(match_mesh(l,m,indices)->vertices.size()==64);
     vs.b++; miss();
     fixed_attr[1].v[0]=1; miss();
     m.dst[0]++; miss();
     regs[1]++; miss();
-    indices.pop_back();
+    for(unsigned i=0;i<1500;i++) { vs.b++; miss(); }
+    indices.resize(31);
     assert(!match_mesh(l,m,indices));
 }
 }
 static void check_clear() {
+    // One cached texture, a shared decode input, a draw, then a short texture.
+    std::vector<uint32_t> records{64,512,0,0, 540,900,0,0, 12,24,910,940, 950,981,0,0};
+    for(bool sampled:{false,true}) {
+        std::vector<std::pair<unsigned,unsigned>> needed{{540,900},{540,900},{550,600}};
+        std::vector<int> writes(1024);
+        auto copied=stage_ranges(records,32,1024,sampled,needed,[&](size_t a,size_t b){
+            for(size_t i=a;i<b;i++) writes.at(i)++;
+        });
+        assert(copied==(sampled?448*4:0));
+        for(unsigned i=0;i<1024;i++)
+            assert(writes[i]==int(i>=32 && !(sampled && i>=64 && i<512)));
+    }
+    for(bool sampled:{false,true}) {
+        std::vector<std::pair<unsigned,unsigned>> needed{
+            {490,512},{64,96},{100,112},{80,104},{630,660},{620,640},{954,958}};
+        std::vector<unsigned> writes(1024);
+        auto saved=stage_ranges(records,32,1024,sampled,needed,[&](size_t a,size_t b){
+            for(size_t i=a;i<b;i++) writes.at(i)++;
+        });
+        assert(saved==(sampled?(490-112+620-540+900-660)*4:0));
+        for(unsigned i=0;i<1024;i++) {
+            bool gap=(112<=i && i<490)||(540<=i && i<620)||(660<=i && i<900);
+            assert(writes[i]==unsigned(i>=32 && !(sampled && gap)));
+        }
+    }
     for(unsigned bpp:{2u,3u,4u}) {
         std::vector<uint32_t> w(136);
         w[0]=8; w[1]=72; w[2]=w[3]=8; w[5]=w[6]=bpp; w[7]=136;
@@ -185,6 +251,38 @@ void check() {
     cur.cull=2;
     queue_projection(v[0],v[1],v[2]);
     assert(triangles.size()==1 && triangles[0].area==0);
+    for(bool lit:{false,true}) {
+        cur.lighting=lit;
+        unsigned stride=lit?54:48, n=269;
+        std::vector<Triangle> mesh(n,triangles[0]);
+        for(unsigned j=0;j<n;j++) {
+            mesh[j].area=j%2;
+            mesh[j].x[1]=j;
+            mesh[j].v[1].z=float(j);
+        }
+        std::vector<uint32_t> one(32+n*(stride+3),0);
+        one[7]=32+n*stride;
+        auto parallel=one;
+        PackJob all{&cur,mesh.data(),n,32,0,9,10,11};
+        assert(all.write(one));
+        auto part=[&](unsigned start,unsigned len) {
+            PackJob job{&cur,mesh.data()+start,len,32+stride*start,start,9,10,11};
+            assert(job.write(parallel));
+        };
+        std::thread a(part,0,128),b(part,128,128);
+        part(256,n-256);
+        a.join(); b.join();
+        assert(one==parallel);
+        auto idx=one.data()+one[7];
+        assert(idx[0]==128 && idx[3]==(32+stride)*4);
+        assert(idx[6]==idx[0] && idx[7]!=idx[1]);
+        mesh[2].v[0].attr[4]+=1;
+        mesh[2].v[2].attr[14]+=1;
+        assert(all.write(one));
+        assert(idx[6]!=idx[0] && (idx[8]!=idx[2])==lit);
+        mesh[1].x[1]=16001;
+        assert(!all.write(one));
+    }
     Draw d{cur,triangles};
     project_fallback(d);
     assert(d.tris.size()==1 && d.tris[0].area>0);
@@ -196,7 +294,25 @@ void check() {
 }
 }
 
+""" + textures[textures.index("template<class Emit>"):textures.index("static std::atomic<unsigned> sampledDraws")] + r"""
 static void test_textures() {
+    for(unsigned step:{8u,16u,32u,48u,64u}) {
+        std::vector<uint32_t> current(step*6,42),previous=current;
+        std::vector<unsigned> positions;
+        auto update=[&](uint32_t *p) {
+            positions.clear();
+            return emit_updates(current.data(),p,current.size(),16,24,
+                [&](unsigned x,unsigned y){positions.push_back(x+y*16);});
+        };
+        assert(update(nullptr)==0 && positions.size()==6);
+        assert(update(previous.data())==6 && positions.empty());
+        current[step-1]++;
+        current[3*step]++;
+        current.back()++;
+        assert(update(previous.data())==3);
+        assert((positions==std::vector<unsigned>{256,136,8}));
+        assert(previous==current && update(previous.data())==6);
+    }
 """ + entries + r"""
     std::vector<uint32_t> source(64,123);
     unsigned t[4]={0,8,8,0};
@@ -226,6 +342,7 @@ static void test_textures() {
 int main() {
     test_signatures();
     test_dependencies();
+    mesh_test::check_feed();
     mesh_test::check();
     check_clear();
     projection_test::check();
@@ -335,6 +452,21 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([sys.executable, "switch/prepare_video.py",
                     "build/upstream/clockwork-master/runtime/src", tmp], check=True)
     pica = (Path(tmp) / "pica.cpp").read_text()
+    mask = pica[pica.index("clip[k]=unsigned"):pica.index(";",pica.index("clip[k]=unsigned"))+1]
+    planes = raster_src[raster_src.index("float plane_distance("):raster_src.index("void latch_output_merger()")]
+    test = test.replace("void check() {\n    LightingCache lights;", planes + """
+void check() {
+    float edge[]={-INFINITY,-2.f,-1.f,-1.e-5f,-0.f,0.f,1.e-5f,1.f,2.f,INFINITY,NAN};
+    for(float x:edge) for(float y:edge) for(float z:edge) for(float w:edge) {
+        Vertex a{};
+        a.a[0]=x; a.a[1]=y; a.a[2]=z; a.a[3]=w;
+        auto p=a.a;
+        unsigned char clip[1];
+        unsigned k=0;
+        """ + mask + """
+        for(int i=0;i<7;i++) assert(((clip[0]>>i)&1)==!(plane_distance(a,i,1.f)>=0));
+    }
+    LightingCache lights;""")
     # Compare emitted triangles and residual assembler state for every
     # list alignment, including a partial triangle from the preceding draw.
     assembler = pica[pica.index("struct Assembler {"):pica.index("} assembler;")+12]
@@ -344,10 +476,15 @@ namespace assembly_test {
 enum { PRIMITIVE_CONFIG };
 unsigned regs[1]{};
 using Vertex=unsigned;
+bool deferring=false;
+int draw_log_state=0;
+bool start_mesh(unsigned) {return true;}
+unsigned clip[20]{};
 std::vector<unsigned> stream;
 void emit_triangle(unsigned a,unsigned b,unsigned c) {
     stream.insert(stream.end(),{a,b,c});
 }
+void mesh_triangle(unsigned a,unsigned b,unsigned c,unsigned) { emit_triangle(a,b,c); }
 """ + assembler + r"""
 void check() {
     unsigned shaded[20],slot[20];
@@ -412,4 +549,4 @@ int main() {
                     "-Ibuild/upstream/clockwork-master/runtime/src/video",
                     "-x", "c++", "-", "-o", str(exe)], input=test, text=True, check=True)
     subprocess.run([exe], check=True)
-    print("Assembly, projection, mesh reuse, clear detection, readback dependencies, render target formats, combiner selection, texture collisions, tile cache, packed writes and display transfers passed")
+    print("Clip masks, parallel packet assembly, projection, mesh reuse, clear detection, readback dependencies, render target formats, combiner selection, texture collisions, tile cache, packed writes and display transfers passed")

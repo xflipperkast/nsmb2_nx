@@ -177,7 +177,7 @@ void stencilOp(uint s,uint op,inout uint depth) {
     depth=(depth&~(mask<<24))|((val&mask)<<24);
 }
 #ifdef GRAPHICS
-layout(location=0) flat in uvec2 drawInfo;
+layout(location=0) flat in uvec4 drawInfo;
 layout(location=1) noperspective in vec3 zwq;
 layout(location=2) noperspective in vec4 color;
 layout(location=3) noperspective in vec4 uv01;
@@ -254,13 +254,13 @@ void shade(uint t,ivec2 pixel,inout uint color,inout uint depth) {
 #endif
     }
     ivec4 prev=ivec4(0),buf=unpack8(wordAt(s+1)),nextBuf=buf;
-    uint mode=wordAt(s)>>8;
+    uint mode=wordAt(s)>>8&3u;
     if(mode!=0u) {
         ivec4 first=mode==1u?255-t0:mode==2u?ivec4(255-t0.rgb,t0.a):t0;
         ivec4 second=255-first;
         ivec4 a=unpack8(wordAt(d+43)),c=unpack8(wordAt(d+48));
         prev=min(first*a/255+second*c/255,255)*primary/255;
-    } else for(uint j=0;j<min(wordAt(s),6u);j++) {
+    } else for(uint j=0;j<min(wordAt(s)&255u,6u);j++) {
         uint stage=d+24+j*5,op=wordAt(stage+3);
         ivec4 k=unpack8(wordAt(stage+4));
         ivec4 arg0=operand(wordAt(stage+0),primary,t0,t1,t2,buf,k,prev);
@@ -322,7 +322,26 @@ void main() {
     uvec4 job=jobs[gl_WorkGroupID.x+512u*gl_WorkGroupID.y];
     if(job.x==0u) return;
     uvec2 xy=gl_LocalInvocationID.xy+uvec2(job.z&65535u,job.z>>16);
-    rgba[job.y+xy.y*job.w+xy.x]=encode(0u,fetchTexel(job.x,ivec2(xy)).abgr);
+    uint base=job.x&0xffffffu, fmt=job.x>>24;
+    uint local=morton(gl_LocalInvocationID.x,7u-gl_LocalInvocationID.y);
+    ivec4 pixel;
+    if(fmt==0u) pixel=unpack8(wordAt(base+local)).abgr;
+    else if(fmt==1u) pixel=decode(1u,readPixel(base,local,3u));
+    else if(fmt<5u) pixel=decode(fmt==2u?3u:fmt==3u?2u:4u,readPixel(base,local,2u));
+    else if(fmt<12u) {
+        uint raw=readPixel(base,fmt>=10u?local/2u:local,fmt<=6u?2u:1u);
+        int a=int(raw&255u),b=int(raw>>8);
+        if(fmt==5u) pixel=ivec4(b,b,b,a);
+        else if(fmt==6u) pixel=ivec4(b,a,0,255);
+        else if(fmt==7u) pixel=ivec4(a,a,a,255);
+        else if(fmt==8u) pixel=ivec4(0,0,0,a);
+        else if(fmt==9u) pixel=ivec4(ivec3(a>>4),a&15)*17;
+        else {
+            a=((a>>int((local&1u)*4u))&15)*17;
+            pixel=fmt==10u?ivec4(a,a,a,255):ivec4(0,0,0,a);
+        }
+    } else pixel=fetchTexel(base,ivec2(xy));
+    rgba[job.y+xy.y*job.w+xy.x]=encode(0u,pixel.abgr);
     return;
 #endif
     if (m[2]==0u) {

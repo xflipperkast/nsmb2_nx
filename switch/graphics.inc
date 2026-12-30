@@ -13,6 +13,44 @@ static unsigned clear_planes(const std::vector<uint32_t> &w) {
     return mask;
 }
 
+// The hardware sampler only touches decoded images. Raw texture bytes
+// are consumed by decode jobs or by the generic unsampled fallback.
+// Preserve packet offsets so cached packets stay byte-comparable.
+template<class Copy>
+static size_t stage_ranges(const std::vector<uint32_t> &records,size_t start,size_t end,
+                           bool sampled,std::vector<std::pair<unsigned,unsigned>> &needed,Copy copy) {
+    size_t saved=0;
+    if(sampled) {
+        std::sort(needed.begin(),needed.end());
+        auto next=needed.begin();
+        for(size_t i=0;i<records.size();i+=4) {
+            if(records[i+2]) continue;
+            unsigned a=records[i],b=records[i+1];
+            if(b-a<256) continue;
+            // A source can be shared by different descriptors. Copy the
+            // union of requested intervals, even when they overlap.
+            while(next!=needed.end() && next->first<a) ++next;
+            unsigned cursor=a;
+            while(next!=needed.end() && next->first<b) {
+                if(cursor<next->first) {
+                    if(start<cursor) copy(start,cursor);
+                    saved+=(next->first-cursor)*4;
+                    start=next->first;
+                }
+                cursor=std::max(cursor,next->second);
+                ++next;
+            }
+            if(cursor<b) {
+                if(start<cursor) copy(start,cursor);
+                saved+=(b-cursor)*4;
+                start=b;
+            }
+        }
+    }
+    if(start<end) copy(start,end);
+    return saved;
+}
+
 // Render in the PICA surface coordinate system. All uploads, draws and
 // readback conversions are ordered inside a single deko3d command list.
 static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
@@ -40,13 +78,23 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         cmd.bindStorageBuffer(DkStage_Compute,1,g.linear.getGpuAddr(),g.linear.getSize());
         cmd.dispatchCompute(width/8,height/8,1);
     };
-    bool sampled=prepareTextures(g,w,records);
+    static std::vector<std::pair<unsigned,unsigned>> needed;
+    needed.clear();
+    bool sampled=prepareTextures(g,w,records,needed);
+    auto packet=static_cast<uint32_t*>(g.data.getCpuAddr());
+    auto copy=[&](size_t a,size_t b) {
+        memcpy(packet+a,w.data()+a,(b-a)*4);
+    };
+    copy(0,w[0]);
+    packet[8]=planes;
+    if(!(planes&1)) copy(w[0],w[1]);
+    size_t tail=w[1]+size_t(width)*height*w[6]/4;
+    if(w[6] && !(planes&2)) copy(w[1],tail);
+    savedBytes+=stage_ranges(records,tail,w.size(),sampled,needed,copy);
     unsigned fast=0,slow=0,bound=0;
     unsigned slot=0;
     bool loadColor=!(planes&1),loadDepth=w[6] && !(planes&2);
     if(loadColor || loadDepth) {
-        auto packet=static_cast<uint32_t*>(g.data.getCpuAddr());
-        packet[8]=planes;
         convert(g.unpack);
         cmd.barrier(DkBarrier_Primitives,0);
         if(loadColor) cmd.copyBufferToImage(cbuf,cv,rect);
@@ -80,52 +128,73 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         DkBlendFactor_SrcAlpha,DkBlendFactor_InvSrcAlpha,DkBlendFactor_DstAlpha,DkBlendFactor_InvDstAlpha,
         DkBlendFactor_ConstColor,DkBlendFactor_InvConstColor,DkBlendFactor_ConstAlpha,DkBlendFactor_InvConstAlpha,
         DkBlendFactor_SrcAlphaSaturate,DkBlendFactor_Zero};
+    cmd.bindIdxBuffer(DkIdxFormat_Uint32,g.data.getGpuAddr()+4*w[7]);
     unsigned first=0;
+    const unsigned *lastState=nullptr,*lastTextures=nullptr;
     for(size_t i=0;i<records.size();i+=4) {
         if(!records[i+2]) continue;
         if(sampled) {
             unsigned mode=tev_mode(w.data()+records[i+1]+24,w[records[i]]&255);
+            auto state=w.data()+records[i];
+            if(mode && !state[13] && state[22]!=1) {
+                mode+=g.programs.size()/2;
+                ++compactDraws;
+            }
             if(mode>g.programs.size()) mode=0;
             if(mode) ++fast; else ++slow;
             if(mode!=bound) {
                 cmd.bindShaders(DkStageFlag_Fragment,{mode?&g.programs[mode-1]:&g.sampled});
                 bound=mode;
             }
-            cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(slot,slot),
-                dkMakeTextureHandle(slot+1,slot+1),dkMakeTextureHandle(slot+2,slot+2)});
+            auto textures=w.data()+records[i+1];
+            if(!lastTextures || memcmp(lastTextures,textures,24*sizeof(unsigned))) {
+                cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(slot,slot),
+                    dkMakeTextureHandle(slot+1,slot+1),dkMakeTextureHandle(slot+2,slot+2)});
+                lastTextures=textures;
+            }
             slot+=3;
         }
         auto s=w.data()+records[i];
-        unsigned count=(records[i+3]-records[i+2])/(s[12]?53:47)*3;
+        unsigned count=(records[i+3]-records[i+2])/(s[12]?54:48)*3;
         if(!count) continue;
-        DkScissor sc{0,0,width,height};
-        if(s[22]==3) sc={s[23],s[24],std::min(width,s[25]+1)-s[23],std::min(height,s[26]+1)-s[24]};
-        cmd.setScissors(0,{sc});
-        unsigned cfg=s[8],k=s[9];
-        bool blend=cfg!=0x01010000;
-        cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,blend));
-        cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,s[7]));
-        if(blend) {
-            dk::BlendState b;
-            b.setFactors(factors[(cfg>>16)&15],factors[(cfg>>20)&15],factors[(cfg>>24)&15],factors[cfg>>28]);
-            b.setColorBlendOp(DkBlendOp(1+(cfg&7))).setAlphaBlendOp(DkBlendOp(1+((cfg>>8)&7)));
-            cmd.bindBlendStates(0,{b});
-            cmd.setBlendConst((k&255)/255.f,((k>>8)&255)/255.f,((k>>16)&255)/255.f,(k>>24)/255.f);
+        // Reuse only the fixed-function state. Each primitive still
+        // selects its own shader constants, texture coordinates and flags.
+        auto prev=lastState;
+        lastState=s;
+        if(!prev || memcmp(prev+22,s+22,5*sizeof(unsigned))) {
+            DkScissor sc{0,0,width,height};
+            if(s[22]==3) sc={s[23],s[24],std::min(width,s[25]+1)-s[23],std::min(height,s[26]+1)-s[24]};
+            cmd.setScissors(0,{sc});
         }
-        dk::DepthStencilState ds;
-        ds.setDepthTestEnable(w[6] && (s[4]!=1 || s[5])).setDepthWriteEnable(w[6] && s[5])
-          .setDepthCompareOp(cmp[s[4]&7]).setStencilTestEnable(w[6] && s[16]);
-        if(w[6] && s[16]) {
-            auto fail=DkStencilOp(1+(s[18]&7)), zfail=DkStencilOp(1+((s[18]>>4)&7));
-            auto pass=DkStencilOp(1+((s[18]>>8)&7));
-            ds.setStencilFrontCompareOp(cmp[s[17]&7]).setStencilBackCompareOp(cmp[s[17]&7])
-              .setStencilFrontFailOp(fail).setStencilBackFailOp(fail)
-              .setStencilFrontDepthFailOp(zfail).setStencilBackDepthFailOp(zfail)
-              .setStencilFrontPassOp(pass).setStencilBackPassOp(pass);
-            cmd.setStencil(DkFace_FrontAndBack,s[21],s[19],s[20]);
+        if(!prev || memcmp(prev+7,s+7,3*sizeof(unsigned))) {
+            unsigned cfg=s[8],k=s[9];
+            bool blend=cfg!=0x01010000;
+            cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,blend));
+            cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,s[7]));
+            if(blend) {
+                dk::BlendState b;
+                b.setFactors(factors[(cfg>>16)&15],factors[(cfg>>20)&15],factors[(cfg>>24)&15],factors[cfg>>28]);
+                b.setColorBlendOp(DkBlendOp(1+(cfg&7))).setAlphaBlendOp(DkBlendOp(1+((cfg>>8)&7)));
+                cmd.bindBlendStates(0,{b});
+                cmd.setBlendConst((k&255)/255.f,((k>>8)&255)/255.f,((k>>16)&255)/255.f,(k>>24)/255.f);
+            }
         }
-        cmd.bindDepthStencilState(ds);
-        cmd.draw(DkPrimitive_Triangles,count,1,first,0);
+        if(!prev || prev[4]!=s[4] || prev[5]!=s[5] || memcmp(prev+16,s+16,6*sizeof(unsigned))) {
+            dk::DepthStencilState ds;
+            ds.setDepthTestEnable(w[6] && (s[4]!=1 || s[5])).setDepthWriteEnable(w[6] && s[5])
+              .setDepthCompareOp(cmp[s[4]&7]).setStencilTestEnable(w[6] && s[16]);
+            if(w[6] && s[16]) {
+                auto fail=DkStencilOp(1+(s[18]&7)), zfail=DkStencilOp(1+((s[18]>>4)&7));
+                auto pass=DkStencilOp(1+((s[18]>>8)&7));
+                ds.setStencilFrontCompareOp(cmp[s[17]&7]).setStencilBackCompareOp(cmp[s[17]&7])
+                  .setStencilFrontFailOp(fail).setStencilBackFailOp(fail)
+                  .setStencilFrontDepthFailOp(zfail).setStencilBackDepthFailOp(zfail)
+                  .setStencilFrontPassOp(pass).setStencilBackPassOp(pass);
+                cmd.setStencil(DkFace_FrontAndBack,s[21],s[19],s[20]);
+            }
+            cmd.bindDepthStencilState(ds);
+        }
+        cmd.drawIndexed(DkPrimitive_Triangles,count,1,first,0,0);
         first+=count;
     }
     specialized+=fast; generic+=slow;

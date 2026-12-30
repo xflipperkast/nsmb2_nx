@@ -12,6 +12,7 @@ def patch(old, new):
     pica = pica.replace(old, new)
 
 
+patch("lanes == 1 || count < 64", "lanes == 1 || count < 3")
 patch("std::thread::hardware_concurrency()", "3u")
 patch("std::thread([this, i] { loop(i); }).detach();",
       "threads[i-1]=std::thread([this,i] { nx_vertex_core(i); loop(i); });")
@@ -29,24 +30,52 @@ patch("    void run(size_t count,", """    std::thread threads[2];
 patch("return generation != seen; });", "return stopping || generation != seen; }); if(stopping) return;")
 patch("Workers &workers() {", "Workers *active_pool=nullptr;\nWorkers &workers() {")
 patch("    static Workers w;", "    static Workers w; active_pool=&w;")
+patch("namespace pica {", """namespace pica {
+bool start_mesh(unsigned);
+void mesh_triangle(const Vertex&,const Vertex&,const Vertex&,unsigned);
+""")
 patch("void draw(bool indexed) {", '#include "geometry.inc"\nvoid draw(bool indexed) {')
 # Keep the shaded data in its cache slot. The reference stays valid
 # through assembly because no other draw can replace a slot in this loop.
 patch("    if (n >= 512) {","    if (n >= 512 || (native && indexed && n >= 96)) {")
 patch("static std::vector<Vertex> shaded;", "static std::vector<Vertex> scratch;")
-patch("        shaded.resize(unique.size());", """        auto *mesh=native ? match_mesh(loader,map,unique) : nullptr;
+patch("        shaded.resize(unique.size());", """        auto lookup_start=std::chrono::steady_clock::now();
+        auto *mesh=native ? match_mesh(loader,map,unique) : nullptr;
+        auto shade_start=std::chrono::steady_clock::now();
+        lookup_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(shade_start-lookup_start).count(),std::memory_order_relaxed);
         auto &shaded=mesh ? mesh->vertices : scratch;
         bool hit=mesh && !shaded.empty();
-        if(!hit) shaded.resize(unique.size());""")
+        static std::vector<uint8_t> scratch_clip;
+        auto &clip=mesh ? mesh->clip : scratch_clip;
+        if(!hit) {
+            shaded.resize(unique.size());
+            clip.resize(unique.size());
+        }""")
+patch("            Vec4 attrs[16];\n            for (size_t k", """            Vec4 attrs[16]{};
+            size_t lane=begin/((unique.size()+2)/3);
+            for (size_t k""")
+patch("shaded[k] = shade(attrs, map);","""shaded[k] = shade(attrs, map,reads[lane]);
+                const float *p=shaded[k].a+POS;
+                clip[k]=unsigned(!(p[3]-p[0]>=0)) | (unsigned(!(p[3]+p[0]>=0))<<1) |
+                    (unsigned(!(p[3]-p[1]>=0))<<2) | (unsigned(!(p[3]+p[1]>=0))<<3) |
+                    (unsigned(!(-p[2]>=0))<<4) | (unsigned(!(p[3]+p[2]>=0))<<5) |
+                    (unsigned(!(p[3]-1.e-5f>=0))<<6);""")
 patch("workers().run(unique.size(), [&](size_t begin, size_t end) {",
-      "auto shade_range=[&](size_t begin, size_t end) {")
+      "alignas(64) uint8_t reads[3][128]{}; auto shade_range=[&](size_t begin, size_t end) {")
 patch("        });\n        for (uint32_t i = 0; i < n; i++) assembler.push", """        };
         if(hit) {
             reused_vertices.fetch_add(unique.size(),std::memory_order_relaxed);
         } else {
+            if(mesh) mesh_misses.fetch_add(unique.size(),std::memory_order_relaxed);
             if(native) native_vertices.fetch_add(unique.size(),std::memory_order_relaxed);
+            auto original=native;
+            if(native && unique.size()>=48) native=prepare_skin(native,vs,reads[0]);
+            if(native!=original) skin_vertices.fetch_add(unique.size(),std::memory_order_relaxed);
             if(native && unique.size()>=256) workers().run(unique.size(),shade_range);
-            else shade_range(0,unique.size());
+            else if(!unique.empty()) shade_range(0,unique.size());
+            native=original;
+            if(mesh) mesh->record(reads);
+            shade_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-shade_start).count(),std::memory_order_relaxed);
         }
         for (uint32_t i = 0; i < n; i++) assembler.push""")
 # Use references for complete triangle lists. Preserve partial primitives
@@ -54,12 +83,34 @@ patch("        });\n        for (uint32_t i = 0; i < n; i++) assembler.push", ""
 patch("        for (uint32_t i = 0; i < n; i++) assembler.push(shaded[size_t(slot[index_at(i)])]);",
       """        auto vertex_at=[&](uint32_t i)->const Vertex& { return shaded[size_t(slot[index_at(i)])]; };
         uint32_t i=0, topology=(regs[PRIMITIVE_CONFIG]>>8)&3;
+        bool fast=!deferring && draw_log_state!=2 && start_mesh(topology==1 || topology==2 ? n : n/3);
+        auto triangle=[&](unsigned a,unsigned b,unsigned c) {
+            if(!fast) return emit_triangle(shaded[a],shaded[b],shaded[c]);
+            unsigned x=clip[a],y=clip[b],z=clip[c];
+            if(!(x&y&z)) mesh_triangle(shaded[a],shaded[b],shaded[c],x|y|z);
+        };
         if(topology==0 || topology==3) {
             while(i<n && assembler.list_count) assembler.push(vertex_at(i++));
-            for(;n-i>=3;i+=3) emit_triangle(vertex_at(i),vertex_at(i+1),vertex_at(i+2));
+            for(;n-i>=3;i+=3)
+                triangle(slot[index_at(i)],slot[index_at(i+1)],slot[index_at(i+2)]);
+        } else if(n>=3 && !assembler.ready && assembler.next==0) {
+            unsigned prev[2]={unsigned(slot[index_at(0)]),unsigned(slot[index_at(1)])};
+            unsigned next=topology==1 ? 0 : 1;
+            for(i=2;i<n;i++) {
+                unsigned k=slot[index_at(i)];
+                triangle(prev[0],prev[1],k);
+                prev[next]=k;
+                if(topology==1) next^=1;
+            }
+            assembler.buffer[0]=shaded[prev[0]];
+            assembler.buffer[1]=shaded[prev[1]];
+            assembler.next=next;
+            assembler.ready=true;
         }
         for(;i<n;i++) assembler.push(vertex_at(i));""")
 # Prepare a compact scatter list once per draw.
+patch("struct OutputMap {", '#include "model_output.inc"\nstruct OutputMap {\n    ModelOutput model;')
+patch("            reg++;\n        }\n    }\n};","            reg++;\n        }\n        model.prepare(src,dst,used);\n    }\n};")
 patch("    int8_t semantic[16][4];", """    int8_t semantic[16][4];
     uint8_t src[28],dst[28],used=0;""")
 patch("semantic[reg][c] = sem < SEMANTIC_COUNT ? int8_t(sem) : -1;",
@@ -75,22 +126,51 @@ pica = pica[:a]+"""    for(unsigned k=0;k<map.used;k++) {
     }
 """+pica[b:]
 pica = 'extern "C" void nx_vertex_core(int);\n' + pica + """
+void pack_parallel(size_t n,const std::function<void(size_t,size_t)> &fn) {
+    pica::workers().run(n,fn);
+}
 extern "C" void nx_stop_vertices() {
     if(pica::active_pool) pica::active_pool->stop();
 }
 """
 pica = pica.replace("ShaderSetup vs;", """ShaderSetup vs;
-using Native = void (*)(const ShaderSetup&, const Vec4*, Vec4*);
+using Native = void (*)(const ShaderSetup&, const Vec4*, Vec4*, uint8_t*);
 Native find_native(const ShaderSetup &, uint32_t);
-std::atomic<unsigned> native_vertices{}, other_vertices{}, reused_vertices{};""")
+Native prepare_skin(Native,const ShaderSetup &,uint8_t *);
+std::atomic<unsigned> skin_vertices{};
+std::atomic<unsigned> native_vertices{}, other_vertices{}, reused_vertices{}, mesh_misses{}, small_vertices{};
+std::atomic<int64_t> lookup_ns{}, shade_ns{};""")
 pica = pica.replace("Vertex shade(", '#include "vertex_cache.inc"\nVertex shade(')
-pica = pica.replace("run_shader(vs, regs[VS_ENTRY]", "shade_cached(regs[VS_ENTRY]")
+patch("Vertex shade(const Vec4 attrs[16], const OutputMap &map) {",
+      "Vertex shade(const Vec4 attrs[16], const OutputMap &map,uint8_t *reads=nullptr) {")
+patch('#include "vertex_cache.inc"', """#include "vertex_cache.inc"
+#include "vertex_feed.inc"
+Vertex shade_mapped(const Vec4 *in,const OutputMap &map,uint8_t *reads);""")
+patch("Vec4 in[16] = {}, out[16] = {};", "Vec4 in[16] = {};")
+patch("    run_shader(vs, regs[VS_ENTRY] & 0xFFFF, in, out);", """    return shade_mapped(in,map,reads);
+}
+Vertex shade_mapped(const Vec4 *in,const OutputMap &map,uint8_t *reads) {
+    Vec4 out[16]{};
+    run_shader(vs, regs[VS_ENTRY] & 0xFFFF, in, out);""")
+patch("            Vec4 attrs[16]{};", """            VertexFeed feed(loader,(regs[VS_INPUT_CONFIG]&15)+1,
+                regs[VS_INPUT_MAP_LO] | (uint64_t(regs[VS_INPUT_MAP_HI])<<32));""")
+patch("loader.read(unique[k], attrs);","feed.read(unique[k]);")
+patch("shaded[k] = shade(attrs, map,reads[lane]);", """if(native && map.model.direct) {
+                    Vec4 out[16]{};
+                    native(vs,feed.in,out,reads[lane]);
+                    map.model.write(shaded[k],out);
+                } else shaded[k]=shade_mapped(feed.in,map,reads[lane]);""")
+patch("run_shader(vs, regs[VS_ENTRY] & 0xFFFF, in, out);",
+      "uint8_t scratch[96]; shade_cached(regs[VS_ENTRY] & 0xFFFF,in,out,reads ? reads : scratch);")
 pica = pica.replace("begin_draw();", "begin_draw(); select_program();")
 # Batch stats on the submitting core to avoid contention between shader lanes.
 patch("        // indexed draws reuse shaded vertices", "        unsigned runs=0;")
 patch("                    e.v = shade(attrs, map);","                    ++runs; e.v = shade(attrs, map);")
 patch("                Vertex v = shade(attrs, map);","                ++runs; Vertex v = shade(attrs, map);")
-patch("    }\n    time_vertices +=", """        if(native) native_vertices.fetch_add(runs,std::memory_order_relaxed);
+patch("    }\n    time_vertices +=", """        if(native) {
+            small_vertices.fetch_add(runs,std::memory_order_relaxed);
+            native_vertices.fetch_add(runs,std::memory_order_relaxed);
+        }
     }
     time_vertices +=""")
 patch("        assembler.push(shade(immediate, OutputMap()));", """        if(native) native_vertices.fetch_add(1,std::memory_order_relaxed);
@@ -115,6 +195,9 @@ raster = raster[:a] + """        uint32_t tex = (regs[base] & 0x0FFFFFFF) << 3;
 marker = "    latch_tev();"
 assert raster.count(marker)==1
 raster = raster.replace(marker,marker+"""
+    // A different color surface already mandates a separate graphics
+    // packet. Start it now while the next surface's vertices are shaded.
+    if(!batch.empty() && batch.back().st.color!=cur.color) flush_draws();
     for(unsigned u=0;u<3;u++) if(cur.sample_tex[u]) {
         auto &tex=cur.tex[u];
         auto reads=[&](uint8_t *base,size_t len) {
@@ -133,12 +216,15 @@ raster = raster.replace(marker,marker+"""
 prefix = """
 #include <array>
 #include <bit>
+#include <functional>
+void pack_parallel(size_t,const std::function<void(size_t,size_t)>&);
 #include <map>
 #include <vector>
 #include <cstdint>
 #include <cstring>
 bool dispatch_tiles(std::vector<uint32_t>&,const std::vector<uint32_t>&,uint8_t*,size_t,uint8_t*,size_t,unsigned);
 void count_cpu(unsigned);
+void count_indexed(unsigned);
 void count_projected(unsigned);
 void count_lighting(unsigned,unsigned);
 void finish_draw();
@@ -180,6 +266,20 @@ raster = raster.replace(marker, """    auto outside=[](const Vertex &v,float ky)
         }
     }
 """ + marker)
+raster += """
+namespace pica {
+bool start_mesh(unsigned count) {
+    if(gpu::active() || cur.skip || cur.wide || !cur.color ||
+       cur.width>1024 || cur.height>1024 || !eligible(cur)) return false;
+    triangles.reserve(std::min(count,8192u));
+    return true;
+}
+void mesh_triangle(const Vertex &a,const Vertex &b,const Vertex &c,unsigned outside) {
+    if(outside) draw_triangle(a,b,c);
+    else queue_projection(a,b,c);
+}
+}
+"""
 (out / "raster.cpp").write_text(prefix + raster)
 
 transfer = (src / "video/transfer.cpp").read_text()

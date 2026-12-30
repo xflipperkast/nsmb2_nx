@@ -1,23 +1,50 @@
-// A batch completes before the next one starts. Never reclaim a texture
-// mid-batch, since earlier draws in the same list still reference it.
+// The previous packet has completed. Images referenced by this packet
+// cannot be patched until the next fence, even if they only have one user.
+static std::atomic<unsigned> unchangedTiles{},decodeTiles{};
+
+// Guest textures are stored bottom-up in whole Morton tiles. The GPU
+// decodes each tile independently, including its ETC alpha plane.
+template<class Emit>
+static unsigned emit_updates(const uint32_t *src,uint32_t *previous,unsigned len,
+                             unsigned width,unsigned height,Emit emit) {
+    unsigned tiles=width*height/64,step=len/tiles,skipped=0;
+    unsigned i=0;
+    for(unsigned row=0;row<height;row+=8) for(unsigned x=0;x<width;x+=8) {
+        unsigned offset=i++*step;
+        if(previous) {
+            if(!memcmp(src+offset,previous+offset,step*4)) {
+                ++skipped;
+                continue;
+            }
+            memcpy(previous+offset,src+offset,step*4);
+        }
+        emit(x,height-8-row);
+    }
+    return skipped;
+}
 static std::atomic<unsigned> sampledDraws{},decodedTextures{};
 static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
-                            const std::vector<uint32_t> &records) {
+                            const std::vector<uint32_t> &records,std::vector<std::pair<unsigned,unsigned>> &needed) {
     struct Entry {
         unsigned offset,width,height,fmt;
         std::vector<uint32_t> source;
+        unsigned key=0;
+        uint64_t packet=0;
     };
     static std::unordered_multimap<uint32_t,Entry> cache;
     static unsigned used=0;
-    auto reset=[] { cache.clear(); used=0; return false; };
+    static std::unordered_map<unsigned,Entry*> recent;
+    static uint64_t packet=0;
+    ++packet;
+    auto reset=[] { recent.clear(); cache.clear(); used=0; return false; };
     auto base=static_cast<uint8_t*>(g.descriptors.getCpuAddr());
     auto images=reinterpret_cast<dk::ImageDescriptor*>(base);
     auto samplers=reinterpret_cast<dk::SamplerDescriptor*>(base+0x20000);
     auto jobs=reinterpret_cast<uint32_t*>(base+0x40000);
     unsigned count=0,n=0;
-    std::unordered_map<unsigned,unsigned> sizes;
+    std::unordered_map<unsigned,std::pair<unsigned,unsigned>> sizes;
     for(size_t i=0;i<records.size();i+=4)
-        if(!records[i+2]) sizes[records[i]]=records[i+1]-records[i];
+        if(!records[i+2]) sizes[records[i]]={records[i+1]-records[i],records[i+3]};
     constexpr DkWrapMode wrap[]={DkWrapMode_ClampToEdge,DkWrapMode_ClampToBorder,
         DkWrapMode_Repeat,DkWrapMode_MirroredRepeat,DkWrapMode_ClampToEdge,
         DkWrapMode_ClampToBorder,DkWrapMode_Repeat,DkWrapMode_Repeat};
@@ -31,7 +58,8 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
                 memset(base+0x20000+n*32,0,32);
                 continue;
             }
-            unsigned width=t[1],height=t[2],len=sizes[t[0]];
+            unsigned width=t[1],height=t[2];
+            auto [len,address]=sizes.at(t[0]);
             if(!len || width<8 || height<8 || width>2048 || height>2048) return reset();
             auto src=w.data()+t[0];
             // Only a lookup hint. Verify all bytes, including ETC alpha.
@@ -52,15 +80,59 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
                 .setFlags(DkImageFlags_PitchLinear).setPitchStride(stride*4).initialize(layout);
             if(!hit) {
                 unsigned bytes=(layout.getSize()+511)&~511u;
-                if(bytes>g.texels.getSize()-used || count+width*height/64>262144) return reset();
-                hit=&cache.emplace(key,Entry{used,width,height,t[3],{src,src+len}})->second;
-                used+=bytes;
-                for(unsigned y=0;y<height;y+=8) for(unsigned x=0;x<width;x+=8) {
-                    auto j=jobs+4*count++;
-                    j[0]=d; j[1]=hit->offset/4; j[2]=x|(y<<16); j[3]=stride;
+                unsigned tiles=width*height/64;
+                if(count+tiles>262144 || len%tiles) return reset();
+                auto &prior=recent[address];
+                uint32_t *previous=nullptr;
+                if(prior && prior->packet!=packet && prior->width==width &&
+                   prior->height==height && prior->fmt==t[3] && prior->source.size()==len) {
+                    auto candidates=cache.equal_range(prior->key);
+                    for(auto it=candidates.first;it!=candidates.second;++it) {
+                        if(&it->second!=prior) continue;
+                        auto node=cache.extract(it);
+                        node.key()=key;
+                        hit=&cache.insert(std::move(node))->second;
+                        previous=hit->source.data();
+                        break;
+                    }
                 }
+                if(!hit) {
+                    if(bytes>g.texels.getSize()-used) return reset();
+                    hit=&cache.emplace(key,Entry{used,width,height,t[3],{src,src+len}})->second;
+                    used+=bytes;
+                }
+                hit->key=key;
+                prior=hit;
+                // Dense updates use one full interval. Sparse updates need
+                // only the source tiles consumed by this packet's decoder.
+                size_t mark=needed.size();
+                unsigned firstJob=count;
+                bool sparse=previous && len>=256;
+                unchangedTiles+=emit_updates(src,previous,len,width,height,[&](unsigned x,unsigned y) {
+                    auto j=jobs+4*count++;
+                    // The native decoder runs on one aligned tile. ETC keeps
+                    // the descriptor for its four compressed subblocks.
+                    unsigned tile=((height-8-y)/8)*(width/8)+x/8;
+                    unsigned start=t[0]+tile*(len/tiles);
+                    if(sparse) {
+                        if(count-firstJob>std::min(tiles/8,512u)) {
+                            sparse=false;
+                            needed.resize(mark);
+                        } else {
+                            unsigned end=start+len/tiles;
+                            if(needed.size()>mark && needed.back().second==start)
+                                needed.back().second=end;
+                            else needed.emplace_back(start,end);
+                        }
+                    }
+                    unsigned base=t[3]<12 ? start : d;
+                    j[0]=base|(t[3]<<24);
+                    j[1]=hit->offset/4; j[2]=x|(y<<16); j[3]=stride;
+                });
+                if(!sparse) needed.emplace_back(t[0],t[0]+len);
                 ++decodedTextures;
             }
+            hit->packet=packet;
             dk::Image img;
             img.initialize(layout,g.texels,hit->offset);
             images[n].initialize(dk::ImageView{img});
@@ -76,6 +148,7 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
     g.descriptors.flushCpuCache(0,(n*32+63)&~63u);
     g.descriptors.flushCpuCache(0x20000,(n*32+63)&~63u);
     if(count) {
+        decodeTiles+=count;
         unsigned padded=count<512?count:(count+511)&~511u;
         memset(jobs+count*4,0,(padded-count)*16);
         g.descriptors.flushCpuCache(0x40000,(padded*16+63)&~63u);
