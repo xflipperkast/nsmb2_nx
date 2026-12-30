@@ -2,7 +2,9 @@
 #include "log.h"
 #include "memory.h"
 
+#ifndef __SWITCH__
 #include <SDL3/SDL.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -63,7 +65,11 @@ void relocate_sections(std::vector<uint8_t> &data) {
 
 std::shared_ptr<kernel::SharedMemory> load_font() {
     const char *configured = std::getenv("NSMB2_SHARED_FONT");
+#ifdef __SWITCH__
+    const char *base = "sdmc:/switch/nsmb2_nx";
+#else
     const char *base = SDL_GetBasePath();
+#endif
     auto path = configured && *configured ? std::filesystem::path(configured)
                                           : std::filesystem::path(base ? base : ".") / "shared-font.bcfnt";
     std::ifstream stream(path, std::ios::binary | std::ios::ate);

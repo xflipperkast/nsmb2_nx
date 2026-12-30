@@ -90,6 +90,22 @@ def printable_ascii(data):
     return data.split(b"\0", 1)[0].decode("ascii", errors="replace")
 
 
+def is_encrypted(stream, offset, header, regions):
+    # Some plaintext dumps retain the original encryption flag. Only trust
+    # plaintext when all three region digests match the cartridge header.
+    if header[0x18F] & 4:
+        return False
+    for name in ("ExHeader", "ExeFS", "RomFS"):
+        if name not in regions:
+            return True
+        start, _, size, digest, _ = regions[name]
+        if not size or size > 1 << 20:
+            return True
+        if hashlib.sha256(read_at(stream, offset + start, size)).digest() != header[digest:digest + 32]:
+            return True
+    return False
+
+
 def inspect_rom(stream, size, hash_rom):
     fmt, partitions = read_cartridge(stream, size)
     report = {"container": fmt, "size": size, "partitions": []}
@@ -107,7 +123,7 @@ def inspect_rom(stream, size, hash_rom):
             "product": printable_ascii(header[0x150:0x160]),
             "ncch_version": int.from_bytes(header[0x112:0x114], "little"),
             "flags": header[0x188:0x190].hex(),
-            "encrypted": not bool(header[0x18F] & 4),
+            "encrypted": is_encrypted(stream, offset, header, regions),
             "regions": {
                 name: {"offset": start, "size": length, "hash_size": hash_size}
                 for name, (start, length, hash_size, *_) in regions.items()
@@ -144,7 +160,7 @@ def extract_primary(stream, size, output, key_file):
     header, length, regions = read_partition(stream, offset, length, 0)
     if any(name not in regions for name in ("ExHeader", "ExeFS", "RomFS")):
         raise ValueError("The primary partition is missing executable data")
-    encrypted = not bool(header[0x18F] & 4)
+    encrypted = is_encrypted(stream, offset, header, regions)
     key_x = None
     if encrypted:
         if header[0x112:0x114] != b"\x02\x00" or header[0x18B] != 0 or header[0x18F] & 0x21:
@@ -163,8 +179,7 @@ def extract_primary(stream, size, output, key_file):
         staged = Path(temp) / "partition.cxi"
         with staged.open("xb") as out:
             local_header = bytearray(header)
-            if encrypted:
-                local_header[0x18F] |= 4
+            local_header[0x18F] |= 4
             out.write(local_header)
             cursor = 512
             for name, (start, count, hash_size, hash_offset, kind) in sorted(
