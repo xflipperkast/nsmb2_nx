@@ -6,6 +6,7 @@ static atomic_bool leaveRequested;
 static bool cover;
 bool session_cover(void){return cover;}
 int course_session(void){return customSlot;}
+int course_gameplay(void){return currentScene==16&&coursePhase==LOADED?customSlot:0;}
 // EU archive open, read and close. Only an active playtest serves the
 // two editor buffers. The original routines handle all campaign requests.
 void __real_f_003ddd24(Ctx *);

@@ -141,11 +141,11 @@ static uint32_t color(uint32_t c){
     return __builtin_bswap32(c);
 }
 static void box(int x,int y,int w,int h,int r,uint32_t c){
-    for(int j=0;j<h;j++){
+    for(int j=y<0?-y:0;j<h&&j+y<PANEL_H;j++){
         int dy=j<r?r-j:j>=h-r?j-h+r+1:0;
         int inset=0;
         while(inset<r && (r-inset)*(r-inset)+dy*dy>r*r)inset++;
-        for(int i=inset;i<w-inset;i++)surface[(y+j)*PANEL_W+x+i]=color(c);
+        for(int i=x+inset<0?-x:inset;i<w-inset&&x+i<PANEL_W;i++)surface[(y+j)*PANEL_W+x+i]=color(c);
     }
 }
 #ifdef __SWITCH__

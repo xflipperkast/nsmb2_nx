@@ -174,7 +174,7 @@ static void bindMesh(dk::CmdBuf &cmd,DkGpuAddr addr,unsigned geometry,unsigned b
 // Render in the PICA surface coordinate system. All uploads, draws and
 // readback conversions are ordered inside a single deko3d command list.
 static void setupTargets(Compute &g,unsigned width,unsigned height,unsigned scale,
-                         bool native16,dk::Image &color,dk::Image &depth) {
+                         bool native16,dk::Image &color,dk::Image &depth,unsigned offset=0) {
     auto init=[&](dk::Image &img,DkImageFormat format,unsigned offset) {
         dk::ImageLayout layout;
         dk::ImageLayoutMaker maker{g.device};
@@ -183,11 +183,11 @@ static void setupTargets(Compute &g,unsigned width,unsigned height,unsigned scal
                           .setTileSize(DkTileSize_SixteenGobs);
         else maker.setFlags(DkImageFlags_UsageRender);
         maker.initialize(layout);
-        if(layout.getSize()>0x800000) fatal("oversize render surface");
+        if(layout.getSize()>0x800000-(offset%0x800000)) fatal("oversize render surface");
         img.initialize(layout,g.images,offset);
     };
-    init(color,native16 ? DkImageFormat_BGR565_Unorm : DkImageFormat_RGBA8_Unorm,0);
-    init(depth,native16 ? DkImageFormat_Z16 : DkImageFormat_Z24S8,0x800000);
+    init(color,native16 ? DkImageFormat_BGR565_Unorm : DkImageFormat_RGBA8_Unorm,offset);
+    init(depth,native16 ? DkImageFormat_Z16 : DkImageFormat_Z24S8,0x800000+offset);
 }
 static void convertSurface(Compute &g, dk::Shader &shader, unsigned width, unsigned height,bool border=false) {
     g.cmd.bindShaders(DkStageFlag_Compute,{&shader});
@@ -288,6 +288,16 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
         if(loadDepth) cmd.copyBufferToImage(zbuf,dv,rect);
         cmd.barrier(DkBarrier_Primitives,0);
     } else ++noImport;
+    // One 4x RGB565 target uses less than half of each 8 MiB plane.
+    // Duplicate only environment draws into those unused halves on one frame.
+    dk::Image skyColor,skyDepth;
+    if(grabSky)setupTargets(g,width,height,scale,native16,skyColor,skyDepth,0x400000);
+    dk::ImageView skyView{grabSky?skyColor:color},skyZ{grabSky?skyDepth:depth};
+    if(grabSky&&!skyContinue){
+        cmd.bindRenderTargets({&skyView},&skyZ);
+        cmd.clearColor(0,DkColorMask_RGBA,0.f,0.f,0.f,1.f);
+        cmd.clearDepthStencil(true,1.f,0,0);
+    }
     cmd.bindRenderTargets({&cv},w[6]?&dv:nullptr);
     cmd.setScissors(0,{DkScissor{0,0,width*scale,height*scale}});
     if(planes&1) {
@@ -451,12 +461,26 @@ static void drawGraphics(Compute &g,const std::vector<uint32_t> &w,
             lastState=nullptr;
         }
         cmd.drawIndexed(DkPrimitive_Triangles,count,1,first,0,0);
+        if(grabSky){
+            auto tex=w.data()+records[i+1];
+            unsigned id=tev_mode(tex+24,s[0]&255);
+            if((id>=6&&id<=16)&&tex[1]<1024&&!(tex[1]==512&&tex[2]==512)){
+                cmd.bindRenderTargets({&skyView},&skyZ);
+                cmd.drawIndexed(DkPrimitive_Triangles,count,1,first,0,0);
+                cmd.bindRenderTargets({&cv},&dv);
+            }
+        }
         first+=count;
     }
     combinedDraws+=joined; diffuseDraws+=diffuseOnly;
     specialized+=fast; generic+=slow;
     cmd.barrier(DkBarrier_Primitives,0);
     cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr()+48);
+    if(grabSky&&!deferExport){
+        cmd.copyImageToBuffer(skyView,rect,DkCopyBuf{g.sky.getGpuAddr(),0,0});
+        cmd.barrier(DkBarrier_Primitives,0);
+        skyQueued=true;grabSky=false;
+    }
     if(deferExport) return;
     if(scale==4) return resolve4x(g,cv,dv,w[6]);
     cmd.copyImageToBuffer(cv,rect,cbuf);

@@ -38,6 +38,7 @@ struct Compute {
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code).create();
     dk::UniqueMemBlock commands = dk::MemBlockMaker{device, 0x200000}.create();
     dk::UniqueMemBlock stamps = dk::MemBlockMaker{device, 0x1000}.create();
+    dk::UniqueMemBlock sky = dk::MemBlockMaker{device,0x400000}.create();
     dk::UniqueMemBlock images = dk::MemBlockMaker{device, 0x1000000}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
     dk::UniqueMemBlock hd = dk::MemBlockMaker{device, 5*hdBytes}
@@ -174,6 +175,7 @@ static void save_materials() {
 static std::atomic<unsigned> mergedPasses{},cleared{},noImport{},zClears{};
 static std::atomic<unsigned> fixedDepth{};
 static std::atomic<long long> savedBytes{},setupNs{},drawNs{},packNs{};
+static bool grabSky,skyPending,skyContinue,skyQueued;
 #include "graphics.inc"
 struct CachedBatch {
     std::vector<uint32_t> input;
@@ -341,6 +343,10 @@ static void retire_draw(bool continuing) {
     using namespace std::chrono;
     auto before=steady_clock::now();
     if(g.complete.wait()!=DkResult_Success) fatal("deko3d fence failed");
+    if(skyPending){
+        skyPending=false;
+        course_capture_ready(static_cast<const uint16_t*>(g.sky.getCpuAddr()));
+    }
     auto done = steady_clock::now();
     if (g.queue.isInErrorState()) fatal("deko3d draw failed");
     auto stamps=static_cast<volatile uint64_t*>(g.stamps.getCpuAddr());
@@ -568,7 +574,21 @@ bool dispatch_tiles(Words &words, const Words &records, const TextureSources &so
             }
         }
         if(scale>1 && scanout) { hdSource=color; sourceWide=passWide; }
+
+        grabSky=continuing&&skyContinue;
+        if(course_capture_wanted()&&course_gameplay()&&topList&&db&&native16&&
+           !continuing&&scale==4&&words[2]==256&&words[3]==416){
+            for(size_t j=0;j+3<records.size();j+=4) if(records[j+2]){
+                auto s=words.data()+records[j];auto t=words.data()+records[j+1];
+                if(tev_mode(t+24,s[0]&255)==6&&(s[0]>>10)==9&&s[4]==1){
+                    grabSky=course_capture_frame();
+                    break;
+                }
+            }
+        }
         drawGraphics(g,words,records,sources,planes,native16,resident,scale,scanout,intermediate,color,depth);
+        skyContinue=grabSky&&intermediate;
+        grabSky=false;
         lastColor=native16 && cacheable ? &hit : nullptr;
         lastScale=scale;
         if(db) { lastDepth=lastColor; lastZScale=scale; }
@@ -587,6 +607,7 @@ bool dispatch_tiles(Words &words, const Words &records, const TextureSources &so
     if(!words[7]) g.data.flushCpuCache(0, (words.size()*4+63)&~63u);
     auto submitted = steady_clock::now();
     if(overlap) retire_draw(true);
+    skyPending=skyQueued;skyQueued=false;
     g.queue.submitCommands(g.cmd.finishList());
     g.queue.signalFence(g.complete,true);
     g.queue.flush();

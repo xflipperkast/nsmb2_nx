@@ -130,7 +130,7 @@ extern "C" void start_guest() {
                 fatal("Cartridge does not match the compiled European revision");
             GameImage game{"BIGRED", 0x100000, 0x602f40, 0xbeeb4, 0x4000, 0x30};
             mem::commit(game.entry, mem::page_up(game.data_end + game.bss_size) - game.entry);
-            mem::commit(COURSE_BIN,0xc000);
+            mem::commit(COURSE_BIN,0xd000);
             prepare_world_test();
             kernel::init(game);
             kernel::run(game);

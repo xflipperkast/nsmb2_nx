@@ -51,7 +51,7 @@ static bool poll_input(PadState *pad) {
     if(menu){
         if(editor_active()){
             static u64 repeat;
-            static bool touching;
+            static bool touching,xTap;
             unsigned d=edit_keys(down),h=edit_keys(held);
             u64 now=armGetSystemTick();
             if(d&0xf000)repeat=now+armGetSystemTickFreq()/4;
@@ -60,6 +60,9 @@ static bool poll_input(PadState *pad) {
             hidGetTouchScreenStates(&t,1);
             bool finger=option[TOUCH]&&t.count;
             bool tap=finger&&!touching;
+            if(d&ED_FAST)xTap=true;
+            if(d&~ED_FAST)xTap=false;
+            if(xTap&&!(h&ED_FAST)){d|=ED_PICK;xTap=false;}
             if(!d&&!finger&&!touching)return false;
             touching=finger;
             editor_step(d,h,finger?(int)t.touches[0].x:-1,finger?(int)t.touches[0].y:-1,tap);
@@ -210,7 +213,9 @@ int main(void) {
         bool dirty;
         if(customSlot){
             if(!menu&&(padGetButtonsDown(&pad)&HidNpadButton_Minus))leaveRequested=true;
+
             int state=coursePhase;
+            if(state==LOADED&&currentScene==16&&course_preview_done())leaveRequested=true;
             if(state==RETURNED){
                 settings_pause(true);
                 int number=customSlot;customSlot=0;settings_in_course=false;coursePhase=IDLE;

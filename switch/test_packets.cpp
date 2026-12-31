@@ -8,7 +8,7 @@ static bool quad=false;
 bool earlyTerrain(){return quad;}
 void finish_draw(){}
 namespace pica {
-thread_local bool splitPass=false;
+thread_local unsigned splitPass=0;
 Rgba sample_texture(const Texture&,float,float){abort();}
 std::atomic<unsigned> model_vertices{};
 bool draw_fills_screen=false;
@@ -36,12 +36,13 @@ static unsigned submitted=0;
 bool dispatch_tiles(std::vector<uint32_t> &w,const std::vector<uint32_t>&r,
                     const TextureSources &sources,uint8_t*,size_t,uint8_t*,size_t,unsigned n) {
     if(quad) {
-        assert(submitted==4 && n==100 && r.size()==12 && w[7]+300==w.size());
+        if(submitted==4)assert(n==100 && r.size()==12 && w[7]+300==w.size());
+        else assert(submitted==5 && pica::splitPass==2 && n==10016 && r.size()==128 && w[7]+30048==w.size());
         assert(pica::splitPass && pica::intermediateLCD);
         ++submitted;
         return true;
     }
-    if(submitted==5) {
+    if(submitted==6) {
         assert(n==1 && r.size()==4 && sources.ranges.size()==1);
         auto &stream=sources.ranges.front();
         auto base=r[2]+pica::IndexedModel::header;
@@ -178,6 +179,20 @@ static void check_mono() {
     d.command(first); d.command(left); d.command(clear);
     assert(!d.command(second,bottom) && !d.right);
     d.reset();
+    MonoDisplay dense;
+    for(unsigned gap:{0x10000u,0x21870u,0x47000u}){
+        second[1]=first[1]+gap;
+        dense.command(first); dense.command(left);
+        dense.command(second,bottom); assert(!dense.right);
+        dense.command(bottom);
+        dense.command(first); dense.command(left);
+        dense.command(second); assert(!dense.right);
+        assert(!dense.command(right));
+        dense.command(first); dense.command(left);
+        dense.command(second); assert(dense.right);
+        assert(dense.command(right)==left[2]);
+    }
+    second[1]=first[1]+0x390;
     MonoDisplay varying;
     for(unsigned i=0;i<18;i++) {
         second[1]+=16;
@@ -348,7 +363,7 @@ int main() {
     }
     assert(submitted==4 && batch.size()==10 && !intermediateLCD);
     batch.clear();
-    splitPass=false;
+    splitPass=0;
     quad=true;
     for(unsigned i=0;i<8;i++) {
         IndexedModel item{};
@@ -360,6 +375,17 @@ int main() {
     }
     assert(submitted==5 && !intermediateLCD);
     batch.clear();
+    // A dense second group can start while the remaining models are
+    // prepared. Do not submit a third intermediate pass.
+    for(unsigned i=0;i<66;i++) {
+        IndexedModel item{};
+        item.shaded=vertices;
+        for(unsigned j=0;j<939;j++) item.indices.push_back(j%3);
+        assert(queue_model(std::move(item)));
+        assert(batch.size()==(i<32 ? i+1 : i-31));
+    }
+    assert(submitted==6 && splitPass==2 && !intermediateLCD);
+    batch.clear();
     quad=false;
     cur.lighting=false;
     IndexedModel raw{};
@@ -370,5 +396,5 @@ int main() {
     for(auto &f:streams) f={reinterpret_cast<const uint8_t*>(positions),16,3,4};
     assert(raw.capture(streams,0,128));
     assert(queue_model(std::move(raw)));
-    assert(submit_tiles(0,1,&cur) && submitted==6);
+    assert(submit_tiles(0,1,&cur) && submitted==7);
 }

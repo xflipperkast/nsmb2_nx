@@ -61,7 +61,10 @@ struct MonoDisplay {
             // The UI variable-length lists and render-to-texture passes
             // are separate. A queued transfer always overrides prediction.
             const uint32_t gap=c[1]-list;
-            if(left && !candidate && gap>=0x190 && gap<0x10000 && !(gap&15)) {
+            // Crowded editor rooms exceed 64 KiB between eye lists.
+            // Still require aligned, forward lists in the same submission
+            // range and a paired transfer or an established pattern.
+            if(left && !candidate && gap>=0x190 && gap<0x100000 && !(gap&15)) {
                 candidate=gap;
                 // The variable-length geometry between the eye lists
                 // changes with object count. For split submissions learn

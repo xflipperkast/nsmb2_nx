@@ -50,7 +50,7 @@ $(OUT)/%.o: $(RT)/src/%.cpp
 $(OUT)/arm_ops.o: $(RT)/src/arm_ops.c | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 PORTLIBS := $(DEVKITPRO)/portlibs/switch
-$(OUT)/settings.o: switch/settings.c switch/settings.h switch/editor.inc switch/course_play.inc switch/course_view.inc switch/course_art.h | $(OUT)
+$(OUT)/settings.o: switch/settings.c switch/settings.h switch/editor.inc switch/course_play.inc switch/course_view.inc switch/course_art.h switch/course_index.h switch/course_parts.h switch/course_background.inc switch/course_icons.inc switch/course_palette.inc switch/course_picker.inc | $(OUT)
 	$(CC) $(CFLAGS) -I$(PORTLIBS)/include/freetype2 -I$(PORTLIBS)/include -c $< -o $@
 $(OUT)/switch/display.o $(OUT)/switch/deko.o $(OUT)/switch/runtime.o: switch/settings.h
 $(OUT)/main.o: switch/main.c switch/session.inc switch/audio.inc switch/settings.h | $(OUT)

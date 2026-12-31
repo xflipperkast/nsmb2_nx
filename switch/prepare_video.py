@@ -256,7 +256,7 @@ patch("void draw(bool indexed) {", """bool omit_eye_draw() {
 void draw(bool indexed) {
     if(omit_eye_draw()) { assembler.reset(); return; }""")
 patch("        immediate_count = 0;\n        begin_draw();", "        immediate_count = 0;\n        if(omit_eye_draw()) { assembler.reset(); return; }\n        begin_draw();")
-pica='namespace pica { thread_local bool mono_eye=false,splitPass=false; }\n'+pica
+pica='namespace pica { thread_local bool mono_eye=false; thread_local unsigned splitPass=0; }\n'+pica
 patch("void process_command_list(uint32_t addr, uint32_t size) {",
       '#include "command_burst.inc"\nvoid process_command_list(uint32_t addr, uint32_t size) {')
 patch("            jump = write(id, value, mask);", """            jump = write(id, value, mask);
@@ -266,7 +266,7 @@ patch("            jump = write(id, value, mask);", """            jump = write(
                 continue;
             }""")
 assert pica.count("flush_draws();") == 1
-pica = pica.replace("flush_draws();", "flush_draws(); ::finish_draw(); splitPass=false;")
+pica = pica.replace("flush_draws();", "flush_draws(); ::finish_draw(); splitPass=0;")
 pica = '#include "indexed_model.h"\n' + pica
 (out / "pica.cpp").write_text("#include <arm_acle.h>\nvoid finish_draw();\n" + pica)
 raster = (src / "video/raster.cpp").read_text()
@@ -392,16 +392,18 @@ bool queue_model(IndexedModel &&model) {
                                cur.half_h>0 && cur.half_h<=1024)) return false;
     // Start the large lit terrain batch while later draws are still
     // being decoded. Keep the final fence at the usual list boundary.
-    // Split at most once to bound the extra readback cost.
-    extern thread_local bool splitPass;
-    if(!splitPass && cur.width==256 && cur.height==416 && cur.lighting && batch.size()>=3 &&
+    // At 4x a crowded scene can also submit a large group of models
+    // while the CPU prepares the tail. Bound the total to two splits.
+    extern thread_local unsigned splitPass;
+    bool crowd=splitPass==1 && batch.size()>=32 && earlyTerrain();
+    if((!splitPass || crowd) && cur.width==256 && cur.height==416 && cur.lighting && batch.size()>=3 &&
        batch.front().st.color==cur.color && batch.front().st.color_format==cur.color_format) {
         unsigned indices=0;
         for(auto &draw:batch) if(draw.model) indices+=draw.model->indices.size();
-        if((batch.size()>=10 && indices>=6000) || (indices>=300 && earlyTerrain())) {
+        if(crowd ? indices>=30000 : ((batch.size()>=10 && indices>=6000) || (indices>=300 && earlyTerrain()))) {
             // The accepted model below must render to this same LCD.
             // Keep the attachments on the GPU until a read or the final pass.
-            intermediateLCD=splitPass=true;
+            ++splitPass; intermediateLCD=true;
             flush_draws();
             intermediateLCD=false;
         }
