@@ -1,6 +1,6 @@
 """Compare actual generated fragment shaders to the generic sampler path on host GL."""
 from array import array
-from compile_tev import lit_material
+from compile_tev import HOT, lit_material, variants
 from pathlib import Path
 import random
 import sys
@@ -23,7 +23,7 @@ layout(location=6) noperspective out vec4 light1;
 void main(){
     uint i=uint(gl_VertexID), s=i*256u;
     vec2 p=vec2(i%32u,i/32u)+.5;
-    gl_Position=vec4(p/16.-1.,0.,1.);
+    gl_Position=vec4(p/16.-1.,2.*.31-1.,1.);
     drawInfo=uvec4(s,s+160u,m[s]>>10,m[s+1]);
     uint d=s+188u;
     material=uvec4(m[d],m[d+5],m[d+10],m[d+15]);
@@ -100,12 +100,14 @@ for i in range(1024):
     words[s+23:s+27]=array("I",[5,4,12,17])
     for unit in range(3):
         words[s+160+8*unit]=(flags>>unit)&1
+only_hot = '--hot' in sys.argv[2:] or '--direct-rgb' in sys.argv[2:]
 only_lit = "--lit" in sys.argv[2:]
 only_compact = "--compact" in sys.argv[2:]
 for n in range(255*255+1):
     assert (n*32897)>>23 == n//255 and n*32897 < 2**31
 tested=0
 for number,pattern in enumerate(patterns*2):
+    if only_hot: break
     if number==len(patterns):
         for s in range(0,len(words),256):
             words[s]&=~(3<<24)
@@ -123,5 +125,43 @@ for number,pattern in enumerate(patterns*2):
     assert draw(general)==draw(specialized),number
     specialized.release()
     tested+=1
-assert tested==(3 if only_lit else len(patterns)*(1 if only_compact else 2))
+assert tested==(0 if only_hot else 3 if only_lit else len(patterns)*(1 if only_compact else 2))
+for mode,flags,index in variants(patterns):
+    if only_lit or only_compact: break
+    if "--direct-rgb" in sys.argv and mode not in (6,14,15,37,38,103,137,142,166): continue
+    pattern=patterns[mode-1]
+    for s in range(0,len(words),256):
+        words[s]=flags<<10 | len(pattern)//4
+        for bit,offset in [(16,6),(17,11),(18,10),(19,12),(14,13)]:
+            words[s+offset]=(flags>>bit)&1
+        words[s+2]=(flags>>3)&7
+        words[s+3]=(flags>>6)&255
+        words[s+22]=(flags>>15)&1
+        for unit in range(3):
+            words[s+160+8*unit]=(flags>>unit)&1
+        for j in range(len(pattern)//4):
+            start=s+184+5*j
+            words[start:start+4]=array("I",pattern[j*4:j*4+4])
+    buf.write(words)
+    specialized=load(f"tev{index}.frag")
+    expected=draw(general)
+    assert expected==draw(specialized),(mode,flags)
+    specialized.release()
+    # OpenGL NDC spans [-1,1]. Match the .31 depth above with the
+    # conventional viewport, allowing one unit of D24 rounding.
+    specialized=load(f"tev{index+len(HOT)}.frag")
+    rgba,z=draw(specialized)
+    # Fixed-depth RGB uses native normalized math for nine materials.
+    # The non-native path above still checks exact bytes for each mode.
+    # Transparency, alpha testing and depth must agree on both paths.
+    if mode in (6,14,15,37,38,103,137,142,166):
+        assert rgba[3::4]==expected[0][3::4],(mode,flags)
+        delta=max(abs(x-y) for x,y in zip(rgba,expected[0]))
+        assert delta<={38:3,137:2}.get(mode,1),(mode,flags,delta)
+    else:
+        assert rgba==expected[0],(mode,flags)
+    assert all(abs(a-b)<1.3e-7 for a,b in zip(array("f",z),array("f",expected[1]))),(mode,flags)
+    tested+=1
+    specialized.release()
+    tested+=1
 print(tested*1024,"fragment color and depth comparisons passed")

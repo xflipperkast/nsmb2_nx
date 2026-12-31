@@ -48,6 +48,20 @@ void shadeModel(uint p,vec4 q,vec3 view,float invW) {
     vec3 eye=unitVector(view);
     vec3 diffuse=vec3(0),specular=vec3(0);
     uint flags=m[p],count=flags&15u;
+    // When only primary RGB and opaque alpha reach the combiner,
+    // skip half vectors, specular lobes and all six LUT reads.
+    if((flags&128u)!=0u) {
+        for(uint i=0u;i<count;i++) {
+            uint a=p+16u+19u*i;
+            uint mode=m[a];
+            vec3 l=unitVector(load3(a+1)+((mode&1u)!=0u ? vec3(0) : view));
+            float nl=dot(l,n);
+            diffuse+=load3(a+7)*((mode&2u)!=0u ? abs(nl) : max(nl,0.))+load3(a+4);
+        }
+        light0=floor(clamp(vec4(diffuse+load3(p+1),1.),0.,1.)*255.)*invW;
+        light1=vec4(0);
+        return;
+    }
     float fresnel=1.;
     for(uint i=0u;i<count;i++) {
         uint a=p+16u+19u*i;
@@ -227,6 +241,9 @@ void main() {
         uv01=load4(v+6);
         uv2=uintBitsToFloat(uvec2(m[v+10],m[v+11]));
     }
+    // Expanded triangles have unit W and already carry window depth.
+    // Hardware depth clamp handles values outside the viewport.
+    gl_Position.z=zwq.x;
     uint lights=m[drawInfo.x+12];
 #ifdef MODEL_LIGHTS
     uint a=t+48+7*j;
@@ -241,4 +258,18 @@ void main() {
     }
 #endif
 #endif
+    // The top LCD is rotated. (400/240)/(16/9) = 15/16.
+    // Transform before hardware clipping, preserving depth, W and the
+    // vertical field of view. Full-screen fills use depth Always.
+    if((m[8]&64u)!=0u && m[drawInfo.x+4]!=1u) {
+#if defined(INDEXED_MODEL) || defined(SHADED_MESH)
+        gl_Position.y*=0.9375;
+#else
+        // Expanded vertices use the padded 416-row viewport. Its visible
+        // center is row 200, not the midpoint of the allocation.
+        const float center=1.-400./416.;
+        gl_Position.y=center+(gl_Position.y-center)*0.9375;
+#endif
+    }
+
 }

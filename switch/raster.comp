@@ -135,7 +135,13 @@ ivec4 operand(uint spec,ivec4 primary,ivec4 t0,ivec4 t1,ivec4 t2,ivec4 buf,ivec4
     int alpha=ao<2?h.a:ao<4?h.r:ao<6?h.g:h.b;
     return ivec4((co&1u)!=0?255-rgb:rgb,(ao&1u)!=0?255-alpha:alpha);
 }
+// Match the CPU reference's signed truncation per component.
+int dot3_8(ivec3 a,ivec3 b) {
+    ivec3 v=((2*a-255)*(2*b-255)+128)/256;
+    return clamp(v.x+v.y+v.z,0,255);
+}
 ivec4 combine(uint op,ivec4 a,ivec4 b,ivec4 c) {
+    if(op==6 || op==7) return ivec4(dot3_8(a.rgb,b.rgb));
     if(op==1) return a*b/255;
     if(op==2) return min(a+b,255);
     if(op==3) return clamp(a+b-128,0,255);
@@ -187,7 +193,8 @@ layout(location=6) noperspective in vec4 light1;
 layout(location=0) out vec4 resultColor;
 void main() {
     uint s=drawInfo.x,d=drawInfo.y;
-    ivec2 pixel=ivec2(gl_FragCoord.xy);
+    uint surfaceFlags=wordAt(8u);
+    ivec2 pixel=ivec2(gl_FragCoord.xy) >> int(((surfaceFlags>>2)&1u)+((surfaceFlags>>4)&1u));
 #define REJECT discard
 #else
 #define REJECT return
@@ -271,7 +278,7 @@ void shade(uint t,ivec2 pixel,inout uint color,inout uint depth) {
             else {
                 ivec4 arg2=operand(wordAt(stage+2),primary,t0,t1,t2,buf,k,prev);
                 prev.rgb=min(combine(op&15u,arg0,arg1,arg2).rgb<<((op>>8)&3u),255);
-                prev.a=min(combine((op>>4)&15u,arg0,arg1,arg2).a<<((op>>10)&3u),255);
+                prev.a=(op&15u)==7u ? prev.r : min(combine((op>>4)&15u,arg0,arg1,arg2).a<<((op>>10)&3u),255);
             }
         }
         buf=nextBuf;
@@ -341,7 +348,12 @@ void main() {
             pixel=fmt==10u?ivec4(a,a,a,255):ivec4(0,0,0,a);
         }
     } else pixel=fetchTexel(base,ivec2(xy));
-    rgba[job.y+xy.y*job.w+xy.x]=encode(0u,pixel.abgr);
+    // One 64-byte x 8-row GOB contains two 8x8 RGBA tiles.
+    // Write directly to the hardware sampler layout without a blit.
+    uint gob=(xy.y&~7u)*job.w+(xy.x>>4)*128u;
+    uint within=((xy.x&8u)<<3)+((xy.y&6u)<<3)+((xy.x&4u)<<1)
+               +((xy.y&1u)<<2)+(xy.x&3u);
+    rgba[job.y+gob+within]=encode(0u,pixel.abgr);
     return;
 #endif
     if (m[2]==0u) {

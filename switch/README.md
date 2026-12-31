@@ -1,6 +1,95 @@
 # Experimental Switch build
 
-The European release (CTR-P-ABEP) runs as a native AArch64 homebrew application. Clockwork translates the game's ARM and Thumb code to C ahead of time. Its runtime handles 3DS services and graphics commands. The current build averages about 55 top-screen updates per second on the stationary 1-1 map and 47 in the tested part of 1-1.
+The European release (CTR-P-ABEP) runs as a native AArch64 homebrew application. Clockwork translates the game's ARM and Thumb code to C ahead of time. Its runtime handles 3DS services and graphics commands. The frame pacing results below distinguish guest swaps from updates copied into the Switch framebuffer.
+
+## Custom courses
+
+Press **X** on the title screen. Choose a slot with the D-pad and use **L/R** for the eleven pages of nine. **A** opens the canvas. **Plus** plays a saved course. The **ZL** settings shortcut also opens the editor during gameplay, but Play is available only from the title so it cannot interrupt a campaign run.
+
+The Switch app runs one copy of NSMB2. The native scene dispatcher requests the course intro and gameplay directly. The custom course service supplies area and layer data from dedicated memory for this playtest. No map file is edited. File writes and resizes are suppressed during playtesting. The course closes back to the title with the draft on screen. Original archive reads resume before the player can enter Solo Play.
+
+- Move with the D-pad or left stick. Hold **X** to skip eight columns. Use **L/R** to choose a part, **A** to paint and **Y** to erase. The toolbar and grid also accept touch with touch input enabled. The first eight columns and final nineteen columns are reserved for the start and finish.
+- **ZL/ZR** undo and redo. **X + L/R** changes the scenery. Click the left stick for 64, 112 or 160 tiles and the right stick for 100 to 500 seconds. Shortening a course hides the extra columns. Lengthening restores them.
+- **Minus** saves. **X + Minus** saves a copy in an empty slot. **B** goes back with a prompt for unsaved work. **Plus** saves and starts a test. Use the normal game controls during the test. **Minus** returns to the canvas. **ZL** opens the same settings as normal gameplay. Resume with **B** before pressing **Minus**. Close the editor and settings with **B** to return to the title.
+- Courses live in `sdmc:/switch/nsmb2_nx/courses/01.lvl` through `99.lvl`. Each has a version and checksum. The previous revision is retained as a .bak after a successful overwrite. The original editor format remains readable.
+- Place `actors.n2a` next to the NRO. The editor reads the stage sheets and background textures directly from the matching European NSMB2-EUR.cxi. The actor file holds static poses from the port's own 1-1 renders. To regenerate it locally, run `switch/pack_course_actors.ps1` with the matching editor-small, editor-start and editor-enemy JPEG captures under build/nx. The pixel masks are specific to those frames. No NSMBDS data is used.
+- From the project root on Linux or WSL, run `gcc -O1 -fsanitize=address,undefined switch/test_editor.c -o /tmp/editor-nx && /tmp/editor-nx` with the local CXI and build/nx/actors.n2a available.
+
+## Settings and widescreen
+
+Press **ZL** to pause and open Settings. Use **L/R** for tabs, the D-pad or left stick to select a row and change values, and **A** to advance a value. **B** or **ZL** saves to `sdmc:/switch/nsmb2_nx/NSMB2_NX.ini` and resumes. The panel and badge are adapted from the local NSMBDS NX port and its MKDS-style layout.
+
+- **Display** offers manual 4x (1600 by 960) and 2x (800 by 480) upper-screen rendering, five layouts, widescreen, stacked spacing, swap and filtering. The default is 4x. Supersampling stays fixed at the selected scale. The old render and adaptive flags are ignored.
+- **Audio** controls master volume, stereo or mono and mute. The DSP supplies a combined mix.
+- **Controls & HUD** enables the FPS badge and selects its corner. It counts changed top images presented per second. It excludes time in Settings. A static image can read zero.
+- **Controller** maps the twelve game buttons, controls touch and assigns the layout shortcut (right stick click by default). Conflicting assignments swap. ZL and the menu controls remain available.
+- **Mods** selects the separate all-world test save or normal saves for the next launch. The legacy `normal-save.flag` forces normal saves.
+
+**Widescreen** defaults to **Maps and levels**. Automatic detection uses the first lit terrain pass and excludes the observed title sequence. Choose **All 3D scenes** for other depth-buffered scenes or **Off** to keep the selected layout. Hold **ZR** to see both screens and use touch, then release it to return. Leave ZR unassigned for this shortcut. Holding ZL and ZR together exits.
+
+For 16:9 the vertex shader scales the rotated horizontal coordinate by 15/16 before clipping. The CPU keeps side triangles for the broader frustum. This reveals about 6.7% more horizontal scenery with the original vertical field of view. Full-screen fills and depth-always overlays retain their original projection and scale with the output. The Switch presents the resolved 800 by 480 upper image at 1280 by 720. The nearest path uses NEON. Game-side room limits and objects removed before submission can still affect the edges. Automatic detection was checked on World 1 and 1-5, not every world or room.
+
+The log counts completed transfers in `frames2` and `frames4`. `lcdFallback` records unmatched upper transfers and `lcdNoDraw` counts those without a shared-surface draw since the preceding display transfer. Raw framebuffer copies have no new geometry to supersample. Settings pauses can produce empty intervals in the diagnostic log.
+
+## 4x renderer
+
+The 4x renderer uses the GPU copy engine to read the first 128 rows of RGB565 and D16 into binding 3 (256 KiB per plane). This strip contains the right edge after rotation, where raw reads intermittently scrambled the HUD on Switch. STORE4X reads the other 12 block rows directly from the uncompressed block-linear targets. The shader assumes 16 GOBs per block, a 1024-pixel pitch and a depth offset of 8 MiB. Keep those assumptions in sync with setupTargets and test_surface.py. Expanded triangles use window Z with hardware depth clamp for compatible materials. The W-buffer path still computes fragment depth.
+
+The current 4x build submits terrain earlier and records the continuation in a second command, descriptor and data buffer set (22.25 MiB allocated on demand). The GPU completes the first pass before the second submission. A matching pair of opaque trapezoids covering the view lets LOAD16 populate just the padded edges. The source-alpha blend path qualifies only when every vertex has unit alpha and reciprocal W, the texture is repeat-wrapped ETC1 and the single combiner stage multiplies vertex color by that texture. Fades, alpha tests, incomplete coverage and depth dependencies keep the normal import.
+
+## Frame scheduling
+
+The guest queues up to 64 ordered GX commands on a graphics worker. Each job owns a copy of the ring entry and any eye-pair lookahead. The worker consumes guest resources until the corresponding completion interrupt, with the kernel lock released during rendering. It joins before the vertex workers and GPU are destroyed. The display runs on core 2 and graphics submission runs on core 1.
+
+Native-depth materials 6, 14, 15, 37, 38, 103, 137, 142 and 166 blend normalized RGB with a half-unit correction for stage truncation. Alpha, discard and depth decisions keep the original path. In the host fixtures the largest observed RGB difference was 3/255 before RGB565 conversion. This is a sampled result, not a bound for arbitrary inputs. Run `python switch/test_draw_flags.py OUT --direct-rgb` with ModernGL after building. The other depth variant still checks exact color bytes. STORE4X uses packed channel sums and assigns guest writes to half of the first warp per group.
+
+The texture decoder writes directly into 16 by 8 RGBA8 blocks using one GOB per block. The descriptor tile size must match the address calculation in raster.comp. Test the mapping with `python switch/test_decode.py`. Aligned textures of 4096 bytes or more can bypass the temporary packet copy. Consecutive shaded meshes update their stream addresses without rebuilding the same attribute layout.
+
+## Widescreen measurements
+
+During the widescreen test in `dist/diagnostics/fps-aspect1.log`, World 1 used 2x in samples 4-7. The underwater room used 4x in samples 17-22. Those 4x samples ranged from 55 to 60 guest swaps/s. The next build moves the badge away from the top-right timer.
+
+## Earlier on-device results
+
+The previous fixed 4x build was measured in `dist/diagnostics/fps-feed4.log`. Samples are one-based. Guest swaps count changes of the guest LCD address. Display copies count changed images supplied to the Switch framebuffer.
+
+| Scene | Samples | Guest swaps/s | Display copies/s |
+| --- | --- | ---: | ---: |
+| Title | 2-3 | 53.6 | 54.0 |
+| World 1 stationary | 5-8 | 51.8 | 51.9 |
+| World 1 walking interval | 9-10 | 50.8 | 50.7 |
+| 1-5 opening pool | 14-15 | 58.6 | 60.0 |
+| 1-5 underwater entrance | 18-22 | 59.9 | 60.0 |
+| Underwater movement and nearby enemies | 24-26 | 58.5 | 58.5 |
+
+The five-second sample during the return to the map fell to 45 guest swaps/s. The run did not cover all worlds. The earlier shader-only build stopped drawing once on World 1 while audio continued. The freeze did not repeat on its second launch or the subsequent builds. The cause remains unknown. A trial that removed the terrain fence showed corrupted graphics and was reverted.
+
+For comparison, `dist/diagnostics/fps-splash4.log` samples 2-3 averaged about 49 guest swaps/s on the title screen, samples 5-8 about 48 on World 1 and samples 12-16 about 45 underwater in 1-5.
+
+### Earlier adaptive comparison
+
+The table shows changed display copies per second and guest swaps per second, in that order. Samples refer to `dist/diagnostics/fps-steady4x.log` and `fps-steadygx.log`. They exclude loads and fades.
+
+| Scene | Fixed 4x | Samples | Adaptive | Scale | Samples |
+| --- | --- | --- | --- | --- | --- |
+| Title | 49.07 / 49.13 | 2-4 | 59.65 / 59.36 | 2x | 2-3 |
+| World 1 stationary | 48.07 / 48.20 | 7-9 | 60.00 / 60.00 | 2x | 11-12 |
+| World 1 walking | 47.60 / 47.53 | 10-12 | 58.13 / 56.13 | 2x | 8-10 |
+| 1-5 opening pool | 60.00 / 60.05 | 17-20 | 60.05 / 55.70 | 4x | 15-18 |
+
+The fixed pool sample ran for 20 seconds without a display gap over 25 ms. The two pool runs used the same internal scale. Their swap rates varied, so these short samples do not establish a locked 60 FPS. Both modes had stalls during transitions. This test did not cover every level.
+
+## Earlier measurements
+
+On the test Switch, fps-split4x.log samples 7 and 8 averaged about 33 displayed frames per second on the World 1 map. At 2x, fps-split2x.log samples 3 and 4 averaged about 58. Split terrain passes keep color and depth on the GPU until the final pass or a guest read. In the World 2 ghost house, sample 17 included two display gaps over 50 ms during the door transition. Samples 18 through 21 had zero gaps over 25 ms and zero generic draws.
+
+## World testing
+
+With all worlds enabled, the test build creates a fresh Slot 1 on every launch under `sdmc:/switch/nsmb2_nx/world-test/`. It starts at 1-5 with 99 lives, all nine world icons, exit and collectible flags, and paid paths. Tap the world icons on the lower screen. The generated save is for course access. Completion stars and record totals are not guaranteed. All three test slots reset on restart. Create an empty `sdmc:/switch/nsmb2_nx/normal-save.flag` before launch to use your original `userdata/` instead. Remove the flag and enable the test save in Mods to resume testing.
+
+Run `py switch/scan_materials.py` from the repository root to inventory the extracted European files. Add `--captured path/to/missing-tev.txt` to include materials logged beside the NRO. Use `--append` to extend the table before rebuilding. `py switch/decompile_tev.py` prints the combiner math. The scan covers 12 DVLB libraries with 22 entries and 1,667 complete combiner blocks. There are also 29 incomplete starts in the executable. Runtime draws can combine register state that never appears as a complete block on disk.
+
+In fps-water2x.log samples 16 through 19, 1-5 underwater produced 1,201 displayed copies in about 20 seconds, zero gaps above 25 ms and zero generic draws. Guest address changes ranged from 55 to 58 per second. Samples 27 through 29 on Star World produced 722 displayed copies in 15 seconds with zero generic draws. The next build includes a Star World transition material and handles overlays that replace both color and alpha in stages 1 through 3 (zero-based). These figures precede that last change.
 
 ## Install and run
 
@@ -9,7 +98,7 @@ Copy the contents of `dist/switch/nsmb2_nx/` to `sdmc:/switch/nsmb2_nx/`. Keep a
 Hold R while starting a game to open hbmenu in application mode. Launch **NSMB2 deko3d**. Use application mode for the larger memory budget. First-run prompts can take several seconds to respond. Choose Cancel on the SpotPass activation prompt for offline play.
 
 - Use the left stick for the circle pad. The D-pad, face buttons and L/R map directly. Plus and Minus map to Start and Select.
-- The enlarged upper screen is on the left. Touch the smaller screen on the right for 3DS touchscreen input.
+- In the default dual-screen layout, touch the smaller screen on the right for 3DS touchscreen input.
 - Hold ZL and ZR together to exit. Avoid exiting while the game is saving.
 
 ## Rebuild
@@ -20,7 +109,7 @@ From the repository root, follow the Windows prerequisites in [BUILD.md](../BUIL
 .\scripts\prepare.ps1 -Cartridge 'C:\path\to\game.3ds'
 ```
 
-In Ubuntu under WSL, install GNU Make 4.3 or later, Python 3.11 or later and devkitPro with devkitA64, libnx, deko3d, uam, nacptool and elf2nro. The Makefile defaults to `/opt/devkitpro`. From PowerShell in the same repository run
+In Ubuntu under WSL, install GNU Make 4.3 or later, Python 3.11 or later and devkitPro with devkitA64, libnx, deko3d, uam, nacptool and elf2nro. The Switch portlibs must include FreeType, HarfBuzz, libpng, zlib and bzip2. The Makefile defaults to `/opt/devkitpro`. From PowerShell in the same repository run
 
 ```powershell
 wsl.exe -d Ubuntu -- bash -lc 'make -j8 -f switch/Makefile OUT=~/build/nsmb2-native package'
@@ -45,13 +134,13 @@ The shader test compares 512 randomized inputs per entry point against the unmod
 
 ## Native color programs
 
-The file `switch/tev.txt` lists 75 observed combiner signatures. Each row has four hexadecimal words per stage for the three source operands and the operation. Colors remain dynamic. The build emits one fragment shader per signature and packs all 75 into `tev.bin`. The renderer binds a new shader only when the signature changes. The CPU checks all instruction words after the signature lookup. Unknown combinations retain the general combiner path. The `direct` and `generic` counters cover draws using native texture samplers.
+The file `switch/tev.txt` lists 100 observed combiner signatures. Each row has four hexadecimal words per stage for the three source operands and the operation. Colors remain dynamic. The build emits two variants per signature in `tev.bin`. The renderer binds a new shader only when the signature changes. The CPU checks all instruction words after the signature lookup. Unknown combinations retain the general combiner path. The `direct` and `generic` counters cover draws using native texture samplers.
 
 The optional test `python3 switch/test_tev.py` requires ModernGL and an OpenGL 4.3 context. It compares 256 randomized inputs per signature with the existing combiner shader. The host tile test also checks selection and rejection of mutated signatures.
 
 ## Renderer and measurements
 
-The Switch backend groups consecutive draws with compatible targets. For color surfaces up to 1024×1024 and batches of up to 1024 draws, it uses deko3d's graphics pipeline. The CPU runs the remaining compiled PICA programs and tests clip planes for draws outside the indexed model path. A separate deko3d vertex shader evaluates supported lighting modes. For fully inside triangles on the native path the native vertex shader performs perspective division, viewport and depth transforms, subpixel rounding and varying setup. Partially clipped primitives retain the CPU projection path. Oversized packets can reconstruct CPU triangles from the queued clip-space data. The GPU fetches vertex data, rasterizes triangles, interpolates attributes, shades fragments and handles depth, stencil and blending. A compute shader decodes the game's tiled textures into a 64 MiB pool of pitch-linear RGBA8 images. Native deko3d samplers handle filtering, borders and wrap modes. A lookup uses sampled words as a hint and checks the full source bytes, dimensions and format before reusing a texture. If a batch exceeds the pool or has unsupported dimensions, the fragment shader samples the original storage buffer for that batch. Hardware filtering can round colors slightly differently from the software sampler.
+The Switch backend groups consecutive draws with compatible targets. For color surfaces up to 1024×1024 and batches of up to 1024 draws, it uses deko3d's graphics pipeline. The CPU runs the remaining compiled PICA programs and tests clip planes for draws outside the indexed model path. A separate deko3d vertex shader evaluates supported lighting modes. For fully inside triangles on the native path the native vertex shader performs perspective division, viewport and depth transforms, subpixel rounding and varying setup. Partially clipped primitives retain the CPU projection path. Oversized packets can reconstruct CPU triangles from the queued clip-space data. The GPU fetches vertex data, rasterizes triangles, interpolates attributes, shades fragments and handles depth, stencil and blending. A compute shader decodes the game's tiled textures into a 64 MiB pool of block-linear RGBA8 images. Native deko3d samplers handle filtering, borders and wrap modes. A lookup uses sampled words as a hint and checks the full source bytes, dimensions and format before reusing a texture. If a batch exceeds the pool or has unsupported dimensions, the fragment shader samples the original storage buffer for that batch. Hardware filtering can round colors slightly differently from the software sampler.
 
 For CPU-transformed batches, the CPU computes a clip mask once per vertex. Hardware packets use 69 words per GPU-lit triangle, 54 for CPU-lit triangles and 48 for unlit triangles, plus three indices each. The draw stores a single viewport shared by all projected triangles. Only the compute path builds edge equations. For CPU lighting, a 128-entry cache compares the reciprocal W, normal quaternion and view vector bit-for-bit before reusing a lighting result. Its validity bits reset at each draw so a new light or LUT state cannot reuse an old result. The renderer swaps submitted packet storage into the batch cache once the GPU has its own copy.
 
@@ -363,4 +452,127 @@ Timing categories overlap. During map movement, CPU vertex work rose to 7.15 ms,
 
 Run the indexed path tests above, `python3 switch/test_tiles.py`, and `python switch/test_surface.py` with ModernGL for the latter. The host checks include 640 register comparisons against the runtime, 30 surface load/store combinations and 2,980 indexed mesh outputs. The two build directories produced identical ELF files. The packaged NROs differed by 21 bytes across mesh.dksh, model.dksh and tev.bin. The tested console copy and `dist/switch/nsmb2_nx/nsmb2.nro` matched byte for byte.
 
-Audio output is muted. Multiplayer is unsupported. Lighting is approximate and some transitions may show banding. Setup prompts repeated on restart and the file menu showed no saved 1-1 clear. Do not rely on progress persisting after exiting.
+## Frame pacing in 1-1
+
+The renderer now recognizes 25 additional combiner signatures captured during play. It compares animated textures in groups of 32 tiles, checks individual changes in mismatched groups and flushes the CPU cache over staged GPU ranges. RGB565 scanout rotates 8 ? 8 blocks together.
+
+For the known triple-buffered EU top LCD, TopScanout tracks up to two completed left transfers and consumes one per VBlank. Two arrivals between refreshes can add one refresh of latency. It drops the oldest entry on overflow and falls back to the guest LCD on incompatible layouts. Guest swap handling and interrupts are unchanged.
+
+Run `python3 switch/profile_fps.py dist/diagnostics/fps-pace.log --start 26 --end 38`. The original flips/s and gap counters measure guest LCD address changes. The shown/s and late/stall columns count changed top images copied into the Switch framebuffer and intervals exceeding 25 and 50 ms. They do not measure physical display refresh. Static screens can have long intervals.
+
+In samples 26?38, 1-1 averaged 54.15 guest swaps/s and 3,876 changed framebuffer copies in 65.03 seconds (59.6/s). The run included stationary sections at the start and music blocks, with movement in between. It recorded 19 copy intervals over 25 ms, none over 50 ms and zero generic sampler draws. Samples 21?24 on the map averaged 58.2 framebuffer updates/s. Scene changes and other areas may still stall. The older logs lack framebuffer copy counters.
+
+The host tests passed 204,800 fragment color/depth comparisons and 25,600 combiner comparisons. The two build directories produced matching ELF files. The packaged NRO matched the hardware download.
+
+## Texture staging on Switch
+
+Large aligned texture sources (32 KiB and up) reserve space at the high end of the staging buffer. The decoder stages merged dirty ranges directly from source memory before submission. A full-range fallback covers sources without sampler ranges. Repeated sampler settings can reuse a descriptor within one packet. The MB counter measures host packet size and excludes externally staged bytes, so it cannot measure total transfer bandwidth.
+
+Compare samples 28-40 of `dist/diagnostics/fps-stream.log` with samples 26-38 above. The same 1-1 route including stationary sections produced 3,887 changed framebuffer copies in 65.02 seconds (59.78/s), with eight intervals over 25 ms and none over 50 ms. Guest swaps averaged 53.77/s. Host packet size per changed frame fell from 2.78 to 0.98 MB and upload time from 3.06 to 2.26 ms. GPU time averaged 2.45 ms in both runs. These are separate runs with some variation in movement timing. Map samples 23-25 averaged 59.23 changed copies/s. Scene changes still produced stalls.
+
+Packet and tile tests passed, including external source staging and fallback. Both build directories produced matching ELF files. The packaged NRO matched the copy retrieved from the Switch.
+
+## Experimental 2x top screen
+
+The 2x build is in `dist/experimental-2x/nsmb2.nro`. The standard package retains the previously tested 1x binary. Source builds select 2x for recognized native 16-bit 256 by 416 upper LCD passes. The padded target becomes 512 by 832, with scaled viewports and scissors. The store shader rotates full-resolution samples for the 800 by 480 top display and selects one sample per guest pixel for ordinary color and depth reads. The lower display stays at 320 by 240.
+
+The initial four host slots tracked three rotating LCD buffers and one writable target. The transfer hook exchanges slots after the fence. Other layouts keep the ordinary display path. Change detection still compares guest pixels, so changes confined to the other subpixels can be missed. Run `python switch/test_surface.py` with ModernGL to check import, guest readback and all 425,984 rotated samples.
+
+In `dist/diagnostics/fps-hd.log`, hd counts changed framebuffer copies from the full-resolution path. Samples 9-10 on the file menu averaged 38.76/s. Samples 22-23 on the map averaged 39.76/s with 11.85 ms GPU time per copy, up from 4.13 ms at 1x. Samples 13 and 24 contain accumulated counters spanning multiple intervals and are excluded.
+
+Samples 26-38 in 1-1 recorded 3,592 full-resolution copies in 65.06 seconds (55.21/s), 55.05 guest swaps/s, 292 intervals over 25 ms and one over 50 ms. GPU time averaged 8.93 ms per copy including 6.22 ms drawing and 2.67 ms exporting. This live run included movement past the music blocks and a stationary stretch. The earlier 1x route had different movement timing. The experimental package matched the downloaded hardware binary.
+
+## Switch audio and 2x performance
+
+The experimental build plays the existing DSP mix through libnx audout. A continuous stereo interpolator converts 32,728 Hz to 48,000 Hz, with 10 ms output buffers and a 50 ms initial queue. The DSP timer never waits for a free buffer. In fps.log, played counts released buffers and audible counts submitted buffers containing nonzero samples. Empty queues, dropped blocks and audio service failures appear as empty, dropped and audio_err. These counters cannot verify speaker volume or subjective quality. The older 1x package remains muted.
+
+Build the host regression test with `cc -std=c11 switch/test_audio.c -o /tmp/test_audio && /tmp/test_audio`. It checks a full second of conversion, channel separation, backpressure and shutdown. Surface tests include independent color and depth imports and guest-only export. The GPU now transposes 16 by 16 tiles in shared memory to write contiguous rows. The game reuses one address for both displays. Only recognized EU top commands send high resolution pixels to the LCD slots.
+
+A fifth slot pins the displayed frame so the frontend can read it directly without an intermediate 800 by 480 copy. Native-resolution lower LCD passes now have explicit color and depth imports when the target changes scale. An earlier test build failed on entering the map. The packaged build passed that transition, the map and entry to 1-1. Its SHA-256 matched the console download.
+
+In `dist/diagnostics/fps-pin2x.log`, samples 4-5 on the title file menu averaged 44.91 changed framebuffer copies/s. Map samples 19-21 averaged 40.15/s. Level samples 23-35 excluding 31 (accumulated counters across two intervals) recorded 3,537 full-resolution copies in 60.03 seconds, 58.92/s and 57.48 guest swaps/s. The run included stationary stretches, 57 gaps over 25 ms and none over 50 ms. Movement samples 26-29 averaged 57.57 copies/s. GPU time per copy averaged 7.07 ms for the level and 10.05 ms for the map. Different movement and timing limit comparisons against the earlier run.
+
+The console released 17,978 audio buffers across samples 1-35. There was one empty queue during startup, no subsequent empty queue events, no dropped buffers and no service errors.
+
+## Specialized 2x fragment shaders
+
+Per-draw timestamps identified expensive map lighting and title texture blends. The instrumented build used barriers between draws, so its individual times helped rank the shaders and do not represent normal frame times. The package excludes the profiling barriers. The compiler builds 40 variants with fixed sampler, lighting and alpha-test flags. The renderer selects a variant only after matching the full combiner and packed flags. Other combinations keep the original shaders. Fog and exclusion clipping still use the general material path.
+
+Run `python3 switch/test_draw_flags.py OUT --hot` on a directory containing the generated shaders to check the new variants. Run `python3 switch/test_tiles.py` to check the generated selector and fallback. To reproduce the 1-1 aggregate, run `python3 switch/profile_fps.py dist/diagnostics/fps-hot2x.log --summary --start 26 --end 37`. The summary normalizes timings by changed framebuffer copies, counts 2x copies separately and flags intervals with implausibly high frame or audio counts.
+
+| Scene | Samples | Changed copies/s | GPU ms/copy | Gaps over 25 ms |
+| --- | --- | --- | --- | --- |
+| Title file menu | 4-6 | 52.80 | 5.18 | 108 |
+| Map at 1-1 | 20-22 | 45.27 | 7.64 | 220 |
+| 1-1 including stationary sections | 26-37 | 59.59 | 5.06 | 20 |
+| Movement within 1-1 | 29-32 | 59.12 | 5.17 | 18 |
+
+The 60.03 second level run produced 3,577 2x copies, 58.49 guest swaps/s and zero copy gaps over 50 ms. The two runs included the same landmarks and different movement timing. Title and map remain below 60 and transitions can stall. The first 37 samples recorded no audio queue starvation, drops or service errors. The hardware download matched `dist/experimental-2x/nsmb2.nro`.
+
+## Moving objects at 2x
+
+Small draws now map the active attributes once per draw. Four 64-bit masks track valid vertex slots for the current draw, avoiding a walk over 256 entries. Direct indexed model submission is available to supported draws with at least 36 indices and a span of 12 or more vertices. The submitting thread can take slices that the vertex workers have yet to claim.
+
+The two eye command lists can move relative to one another as objects enter and leave the scene. When a transfer follows in the same GX submission, the renderer checks its destination. When it arrives separately, the renderer can predict the right eye after 16 confirmed pairs for that clear layout. This is specific to the observed EU game. A mismatch resets that layout's history and may lose the misidentified draw. The predicted and mismatch counters report this path.
+
+The packet tests exercise changing eye spacing and conflicting transfers. The host tests cover repeated and colliding indices across draws, worker starvation, 4,096 vertex batches, 16 pool shutdowns and 640 register comparisons.
+
+Compare samples 29-32 of `dist/diagnostics/fps-hot2x.log` with 19-22 of `dist/diagnostics/fps-pair2x.log`. The opening coin route through 1-1 recorded 18 then 3 changed-copy gaps over 25 ms in about 20 seconds. Vertex time per changed copy fell from 2.70 to 2.20 ms. The two runs had different jump timing and coin totals. The new build produced 1,197 full-resolution copies in 20.02 seconds (59.79/s), with 57.04 guest swaps/s. Samples 37-41 on a second pass included longer bursts of movement and had four gaps over 25 ms in 25.01 seconds. Neither window includes a death or map transition. These still produce long gaps. Through sample 49 the renderer recorded 183 predictions and zero mismatches. The downloaded NRO matched the experimental package.
+
+### Direct 2x display writes
+
+The experimental build writes each LCD rectangle straight into the libnx block-linear RGBA8 framebuffer. This removes the intermediate 720p image and its full-screen conversion. Input polling uses a separate lock. Two frequently used lighting programs on the title and map use FP32 products with explicit 8-bit truncation. All 40,960 specialized color and depth comparisons passed on desktop GL. The host test checks every framebuffer pixel including padding at both scales.
+
+Hardware results from `dist/diagnostics/fps-blit2x.log` follow. Copies count upper LCD updates at the display thread. Guest swaps count changes of the guest LCD address. Neither counter measures unique animation frames.
+
+| Scene | Samples | Seconds | Guest swaps/s | 2x copies/s | Gaps over 25 ms | Over 50 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Title with file select | 4-6 | 15.02 | 55.86 | 56.06 | 59 | 0 |
+| Map at 1-1 | 19-24 | 30.01 | 49.95 | 49.98 | 299 | 0 |
+| 1-1 including jumps, coins and idle time | 26-37 | 60.00 | 58.17 | 59.85 | 4 | 0 |
+
+Sample 25 includes level entry and four gaps over 50 ms. No audio queue underruns or dropped blocks appeared in these windows. On the map GPU work averaged 7.73 ms per copy including 5.85 ms drawing. CPU vertex processing took 3.55 ms. Fence wait overlaps GPU time. The map still misses roughly ten refreshes per second. The NRO read back from the Switch matched the experimental package.
+
+### Map material decoding and direct mesh uploads
+
+Run `python switch/decompile_tev.py 37 38 42 64` to print the world map examples in `dist/diagnostics/world-materials.txt`. Omit the IDs to decode all 100 captured material signatures. This reconstructs the six-stage PICA combiner from packet operands. Constants, vertex colors and texture samples are draw inputs. Each stage reads the previous result. A buffer write becomes visible two stages later. Arithmetic uses unsigned 8-bit channels with truncation after multiplication.
+
+Material 38 lights the map with five stages. First it adds the diffuse light and constant color weighted by inverse specular alpha. It preserves vertex alpha times texture alpha. It tints the texture with the second constant, multiplies that by the buffered lighting and adds specular color. The last stage multiplies by the saturated sum of vertex color and the fifth constant, doubles the result and clamps it. Material 37 needs only diffuse light and texture color.
+
+The renderer skips secondary lighting when all color and alpha inputs permit it and the primary alpha does not require Fresnel. It joins adjacent expanded triangles sharing shaders, fixed state and active samplers. Each triangle retains its own constants. Indexed meshes keep separate bindings. Their immutable vertex spans go straight to staging memory while their owning batch is alive. The MB counter only measures inline packet bytes, excluding external vertex and texture ranges.
+
+The display thread now handles HD cache maintenance on the pinned slot. Draw completion still precedes the guest completion interrupt. The 2x export shader shares color reads between the rotated LCD and guest readback. The fixed screen layout no longer asks the CPU to shade an extra model vertex for desktop scene classification.
+
+Compare `dist/diagnostics/fps-blit2x.log` samples 19-24 with `dist/diagnostics/fps-stream2x.log` samples 19-25. The profiler excludes sample 23 of the latter because its five-second interval contains 515 copies and 1,000 audio buffers. Each remaining map window covers 30.01 seconds. Draws per displayed copy fell from 152 to 100. Vertex time fell from 3.55 to 3.43 ms, export from 1.16 to 1.14 ms and fence wait from 8.17 to 8.13 ms. GPU drawing stayed near 5.85 ms and upload went from 1.93 to 1.95 ms. Copies rose from 49.98 to 51.35 per second and gaps over 25 ms fell from 299 to 259.
+
+In the same stream build samples 4-6 at file select gave 56.73 copies/s and 48 gaps above 25 ms. Level entry in sample 27 had four gaps over 50 ms. Samples 28-39 of 1-1 recorded 58.76 guest swaps/s and 59.85 copies/s. Seven gaps exceeded 25 ms compared with four in the prior minute, with none above 50 ms. Movement timing varied between runs. The downloaded NRO matched the experimental binary.
+
+### World map draw scheduling at 2x
+
+The 256 by 416 LCD passes place the color and depth planes after the index data in GPU staging. The CPU builds geometry without first copying the two guest attachments. Texture dependencies still wait for overlapping writes. A draw can keep Z16 across the bottom LCD pass if the depth bytes and scale still match. The replay path stays disabled for these direct inputs.
+
+For indexed models with a supported depth range, the viewport maps the original homogeneous clip position to PICA depth. The 40 specialized material variants without W buffering can omit fragment depth writes. The general shaders still handle other transforms. The host test with `--hot` checks both sets against the generic shader, covering 81,920 color and depth results.
+
+For large lit batches, submit the first group after at least ten draws and 6,000 model indices. Later vertex processing and packet assembly overlap that work. The next dispatch waits for the previous owner of the staging block and checks plane contents. A list can split once. The guest still receives its completion interrupt after the final fence. The vertex timer now includes some submission work because the split happens inside model assembly. GPU and CPU timings overlap.
+
+Hardware captures in `dist/diagnostics` use the World 1 map at the 1-1 node. The display counter measures changed upper LCD copies. Guest swaps count changes of the LCD address. Neither measures unique animation frames. The original guest VBlank interval was 16.715 ms, about 59.83 Hz.
+
+| Log | Samples | Guest swaps/s | 2x copies/s | Fence wait ms/copy | Copy gaps over 25 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| fps-stream2x.log | 19?25 excluding 23 | 51.38 | 51.35 | 8.13 | 259 |
+| fps-depth2x.log | 18?23 | 53.08 | 53.05 | 7.99 | 209 |
+| fps-split2x.log | 15?21 | 59.81 | 59.81 | 4.91 | 7 |
+| fps-pace2x.log | 15?26 | 59.82 | 59.82 | 4.91 | 13 |
+| fps-triple2x.log | 17?23 | 59.80 | 59.80 | 4.85 | 8 |
+| fps-sync60.log | 16?43 | 59.93 | 59.93 | 5.19 | 13 |
+| fps-last2x.log | 16?40 | 59.96 | 59.97 | 4.48 | 7 |
+
+An earlier 2x queue worker stopped producing frames during profiling and was removed. The current 4x scheduler is described above. Omitting the intermediate export cut GPU time but produced only 54.12 guest swaps/s in fps-carry2x.log samples 15?20. The retained path exports both batches to guest VRAM and keeps their attachments resident when possible.
+
+SD profiling runs separately and drains the counters only after the log opens. The frame presenter waits for a new LCD image with a two millisecond timeout for polling input. The final build keeps two display buffers. The Switch guest VBlank interval is now 16,666,667 ns, a 0.29% increase in refresh frequency. This can slightly speed up gameplay tied to VBlank. Audio still uses the original mixer rate. All runs used the same 2x upper screen and audio output, with no CPU or GPU clock adjustment.
+
+The final build waits until the next accepted model targets the same LCD before splitting. It omits the intermediate HD rotation. The first batch still exports guest pixels and the last batch supplies the rotated screen. The packet test checks that twenty lit meshes issue exactly one early submission and retain the last ten meshes.
+
+Run `python switch/profile_fps.py dist/diagnostics/fps-last2x.log --summary --start 16 --end 40` for the continuous 125.03 second test after map entry. It included two sets of nine round trips between the start and 1-1 plus stationary time. All 7,498 copies used 2x. There were seven guest swap gaps above 25 ms and seven display gaps above 25 ms. No display gap exceeded 50 ms. The longest guest swap interval was 33.43 ms. Samples 17?25 ran 45.01 seconds with zero gaps above 25 ms. Audio recorded no empty queues, drops or service errors. The test only covers this part of World 1. Samples 13?14 include the map transition and two gaps above 50 ms. The Switch download matched `dist/experimental-2x/nsmb2.nro`.
+
+Multiplayer is unsupported. Lighting is approximate and some transitions may show banding. Setup prompts repeated on restart and the file menu showed no saved 1-1 clear. Do not rely on progress persisting after exiting.

@@ -2,7 +2,14 @@
 #include "raster.cpp"
 #include <cassert>
 #include "mono.h"
+void count_cpu(unsigned){abort();}
+void count_merge(unsigned){}
+static bool quad=false;
+bool earlyTerrain(){return quad;}
+void finish_draw(){}
 namespace pica {
+thread_local bool splitPass=false;
+Rgba sample_texture(const Texture&,float,float){abort();}
 std::atomic<unsigned> model_vertices{};
 bool draw_fills_screen=false;
 int draw_anchor=0;
@@ -12,7 +19,12 @@ namespace gpu {
 bool active(){ return false; }
 void triangle(const Vertex&,const Vertex&,const Vertex&){ abort(); }
 }
-unsigned pack_lights(const LightingState&,std::vector<uint32_t>&){abort();}
+struct LightingState {};
+unsigned pack_lights(const LightingState&,std::vector<uint32_t>& words){
+    unsigned pos=words.size();
+    words.push_back(0);
+    return pos;
+}
 void fragment_lighting(const LightingState&,const float*,const float*,const Rgba*,Rgba&,Rgba&){ abort(); }
 }
 void sync_source(const void*,size_t){}
@@ -22,15 +34,51 @@ void count_indexed(unsigned){}
 void pack_parallel(size_t n,const std::function<void(size_t,size_t)> &fn){fn(0,n);}
 static unsigned submitted=0;
 bool dispatch_tiles(std::vector<uint32_t> &w,const std::vector<uint32_t>&r,
-                    uint8_t*,size_t,uint8_t*,size_t,unsigned n) {
+                    const TextureSources &sources,uint8_t*,size_t,uint8_t*,size_t,unsigned n) {
+    if(quad) {
+        assert(submitted==4 && n==100 && r.size()==12 && w[7]+300==w.size());
+        assert(pica::splitPass && pica::intermediateLCD);
+        ++submitted;
+        return true;
+    }
+    if(submitted==5) {
+        assert(n==1 && r.size()==4 && sources.ranges.size()==1);
+        auto &stream=sources.ranges.front();
+        auto base=r[2]+pica::IndexedModel::header;
+        assert(stream.vertex && w[base]==r[2] && w[7]==base+15);
+        for(unsigned j=0;j<7;j++) assert(base+w[base+1+j*2]/4==stream.start);
+        assert(stream.start>=w[1]+256*416/2);
+        assert(std::bit_cast<float>(stream.src[4*127])==127.f);
+        ++submitted;
+        return true;
+    }
+    if(submitted==3) {
+        assert(n==2000 && r.size()==40 && w[7]+6000==w.size());
+        assert(pica::splitPass && pica::intermediateLCD);
+        ++submitted;
+        return true;
+    }
+    if(submitted==2) {
+        assert(w[2]==256 && w[3]==416 && w[7]+3==w.size());
+        assert(w[0]>=w.size() && !(w[0]&15));
+        assert(w[1]==w[0]+256*416/2);
+        assert(w[1]+256*416/2<=sources.limit);
+        ++submitted;
+        return true;
+    }
     if(submitted) {
         assert(n==1 && r.size()==4 && r[3]==0xe0000003u);
         unsigned g=r[2];
         assert(w[g]==r[0] && w[g+1]==r[1] && w[g+3]==g);
-        assert(w[7]==g+4+3*24);
+        assert(w[7]==g+5 && sources.ranges.size()==1);
+        unsigned stream[72]{};
+        assert(sources.stage(true,{},[&](unsigned a,unsigned b,const uint32_t *src) {
+            assert(a==w[g+4] && b-a==72);
+            memcpy(stream,src,sizeof stream);
+        })==0);
         for(unsigned k=0;k<3;k++) {
             assert(w[w[7]+k]==k);
-            assert(std::bit_cast<float>(w[g+4+24*k+22])==float(k));
+            assert(std::bit_cast<float>(stream[24*k+22])==float(k));
         }
         ++submitted;
         return true;
@@ -119,14 +167,117 @@ static void check_mono() {
             assert(!d.command(bottom) && !d.right);
         }
     }
+    // Different scene complexity changes spacing between the eye lists.
+    second[1]+=0x150;
+    d.command(first); d.command(left);
+    assert(!d.command(second,right) && d.right);
+    assert(d.command(right)==left[2]);
+    d.command(first); d.command(left);
+    assert(!d.command(second,left) && !d.right);
+    d.reset();
+    d.command(first); d.command(left); d.command(clear);
+    assert(!d.command(second,bottom) && !d.right);
+    d.reset();
+    MonoDisplay varying;
+    for(unsigned i=0;i<18;i++) {
+        second[1]+=16;
+        varying.command(first); varying.command(left);
+        varying.command(second);
+        assert(varying.predicted==(i>=16));
+        assert(varying.command(right)==(i>=16 ? left[2] : 0));
+        varying.command(bottom);
+    }
+    varying.command(first); varying.command(left); varying.command(clear);
+    second[1]+=16;
+    varying.command(second);
+    assert(!varying.right);
+    varying.command(right);
+    varying.command(first); varying.command(left);
+    varying.command(second,bottom);
+    assert(!varying.right);
+    varying.command(bottom);
+    varying.command(first); varying.command(left);
+    varying.command(second);
+    assert(!varying.right);
+    TopScanout fifo;
+    auto put=[&](unsigned addr){ left[2]=addr; fifo.completed(left); };
+    auto pop=[&]{ return fifo.next(0x1f001010,512,2); };
+    put(0x1f000000); put(0x1f034000);
+    assert(pop()==0x1f001010 && pop()==0x1f035010);
+    assert(pop()==0 && pop()==0x1f001010);
+    put(0x1f000000); put(0x1f034000); put(0x1f300000);
+    assert(pop()==0x1f035010 && pop()==0x1f301010);
+    put(0x1f034000);
+    assert(fifo.next(0x1f000000,480,2)==0x1f000000 && !fifo.first);
+    left[2]=0x1f000000;
     d.command(first); d.command(left); d.command(bottom);
     assert(!d.command(second) && !d.right);
     left[5]^=4;
     d.command(first); d.command(left);
     assert(!d.command(second) && !d.right);
 }
+#include "render_scale.h"
+static void checkResolution() {
+    static_assert(topScale==4);
+    // Initial packets observed in the title, World 1, the pool and the
+    // underwater room. Skip the title even if later draws include actors.
+    SceneLayers title,map,pool,water;
+    title.observe(6,9,1,true);
+    title.observe(7,9,4,true);
+    title.observe(8,0x2031,4,true);
+    title.observe(31,0x80009,4,true);
+    map.observe(37,0x80009,1,true);
+    map.observe(38,0x80009,4,true);
+    pool.observe(6,9,1,true);
+    pool.observe(15,0x8000b,4,true);
+    water.observe(6,9,1,true);
+    water.observe(31,0x80009,4,true);
+    assert(!title.wide(1) && title.wide(2));
+    assert(map.wide(1) && pool.wide(1) && water.wide(1));
+    assert(!map.wide(0) && !water.wide(0) && !SceneLayers{}.wide(1));
+    std::vector<uint32_t> w(36),records={1,8,0,0,9,0,36,48};
+    w[31]=3; w[34]=239; w[35]=319;
+    assert(!upperView(w,records));
+    w[35]=399;
+    assert(upperView(w,records));
+    w[31]=0;
+    assert(upperView(w,records));
+    w[31]=1;
+    assert(!upperView(w,records));
+    w[31]=3; records[6]=0;
+    assert(!upperView(w,records));
+}
 int main() {
+    checkResolution();
     check_mono();
+    TextureSources src;
+    std::vector<uint32_t> data(16384);
+    auto p=reinterpret_cast<uint8_t*>(data.data());
+    assert(!src.add(p+1,32768,1) && !src.add(p,2048,1));
+    TextureSources medium;
+    auto tile=medium.add(p,4096,1);
+    assert(tile==0x400000-1024);
+    assert(medium.stage(true,{},[](unsigned,unsigned,const uint32_t*){assert(false);})==4096);
+    unsigned a=src.add(p,32768,1),b=src.add(p+32768,32768,2);
+    assert(src.limit==b && b+8192==a && a+8192==0x400000);
+    unsigned copied=0;
+    auto copy=[&](unsigned i,unsigned j,const uint32_t *ptr) {
+        assert(ptr==data.data()+(i>=a ? i-a : 8192+i-b));
+        copied+=j-i;
+    };
+    assert(src.stage(true,{{50,100},{b,b+8},{b+4,b+15},{a+10,a+16}},copy)==65536-84);
+    assert(copied==21 && src.stage(false,{},copy)==0 && copied==16405);
+    // A vertex stream between textures must be copied in full, even
+    // when the decoder needs only the two neighboring texture slices.
+    auto v=src.add(p,96,0,true);
+    auto c=src.add(p,32768,3);
+    std::vector<unsigned> spans;
+    src.stage(true,{{c,c+1},{b,b+3}},[&](unsigned i,unsigned j,const uint32_t *ptr){
+        spans.push_back(i);
+        spans.push_back(j);
+        assert(ptr==data.data()+(i==b?8192:0));
+    });
+    assert((spans==std::vector<unsigned>{c,c+1,v,v+24,b,b+3}));
     check_streams();
     using namespace pica;
     static uint8_t target[64*64*4]{};
@@ -173,6 +324,51 @@ int main() {
     }
     assert(queue_model(std::move(shaded)));
     assert(submit_tiles(0,batch.size(),nullptr) && submitted==2 && model_vertices==8);
+    auto &lcd=batch[0].st;
+    static uint8_t rgb[256*416*2],z16[sizeof rgb];
+    lcd.width=256; lcd.height=416;
+    lcd.color=rgb; lcd.depth=z16;
+    lcd.color_bpp=lcd.depth_bpp=2;
+    assert(submit_tiles(0,1,&lcd) && submitted==3);
     expand_model(batch[0]);
     assert(!batch[0].model && batch[0].tris.size()==1);
+    cur=batch[0].st;
+    batch.clear();
+    cur.light=std::make_shared<LightingState>();
+    cur.lighting=true;
+    cur.logic=3;
+    // Once a successor is known, submit the first ten lit meshes.
+    // Reaching the same threshold again must leave the tail intact.
+    for(unsigned i=0;i<20;i++) {
+        IndexedModel item{};
+        item.shaded=vertices;
+        for(unsigned j=0;j<600;j++) item.indices.push_back(j%3);
+        assert(queue_model(std::move(item)));
+        assert(batch.size()==(i<10 ? i+1 : i-9));
+    }
+    assert(submitted==4 && batch.size()==10 && !intermediateLCD);
+    batch.clear();
+    splitPass=false;
+    quad=true;
+    for(unsigned i=0;i<8;i++) {
+        IndexedModel item{};
+        item.shaded=vertices;
+        unsigned length=i==2 ? 102 : 99;
+        for(unsigned j=0;j<length;j++) item.indices.push_back(j%3);
+        assert(queue_model(std::move(item)));
+        assert(batch.size()==(i<3 ? i+1 : i-2));
+    }
+    assert(submitted==5 && !intermediateLCD);
+    batch.clear();
+    quad=false;
+    cur.lighting=false;
+    IndexedModel raw{};
+    raw.indices={0,1,127};
+    Vec4 positions[128]{};
+    for(unsigned i=0;i<128;i++) positions[i][0]=float(i);
+    ModelField streams[7];
+    for(auto &f:streams) f={reinterpret_cast<const uint8_t*>(positions),16,3,4};
+    assert(raw.capture(streams,0,128));
+    assert(queue_model(std::move(raw)));
+    assert(submit_tiles(0,1,&cur) && submitted==6);
 }

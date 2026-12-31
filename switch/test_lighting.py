@@ -34,6 +34,14 @@ for k in range(256):
         buffer.write(case)
         vao.transform(result,mode=gl.POINTS,vertices=3)
         values = struct.unpack("24f",result.read())
+        if not case[256*4]&16:
+            case[256*4]|=128
+            buffer.write(case)
+            vao.transform(result,mode=gl.POINTS,vertices=3)
+            diffuse=struct.unpack("24f",result.read())
+            for j in range(0,24,8):
+                assert diffuse[j:j+4]==values[j:j+4]
+                assert not any(diffuse[j+4:j+8])
         errors.extend(abs(2*a-b) for a,b in zip(values,packet[32:56]))
 print(len(errors),"channels, max error",max(errors),"differing",sum(x!=0 for x in errors))
 assert max(errors)<=1

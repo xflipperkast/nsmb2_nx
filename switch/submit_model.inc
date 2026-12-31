@@ -3,7 +3,7 @@
 template<bool dense=false,class Index>
 static bool submit_model(const VertexLoader &loader,const OutputMap &map,
                          const std::vector<uint32_t> &unique,const std::vector<int32_t> &slot,
-                         unsigned n,Index index_at,float &last_w) {
+                         unsigned n,Index index_at) {
     if(!native || deferring || draw_log_state==2 || (!dense && unique.size()<32) ||
        unique.size()>65536 || n>262144 || !start_mesh(0)) return false;
     unsigned topology=(regs[PRIMITIVE_CONFIG]>>8)&3;
@@ -25,7 +25,7 @@ static bool submit_model(const VertexLoader &loader,const OutputMap &map,
         }
         first=lo;
         length=hi-lo+1;
-        if(length<32 || length>n || length>65536) return false;
+        if(length<6 || length>n || length>65536) return false;
     } else {
         auto bounds=std::minmax_element(unique.begin(),unique.end());
         first=*bounds.first;
@@ -74,14 +74,13 @@ static bool submit_model(const VertexLoader &loader,const OutputMap &map,
         }
     }
     if(!queue_model(std::move(model))) return false;
-    // Keep the frontend's perspective classification and strip/fan tails.
-    auto shade_one=[&](unsigned k) {
-        feed.read(compact ? unique[k] : first+k);
-        return shade_mapped(feed.in,map,reads);
-    };
-    if constexpr(dense) last_w=shade_one(index_at(n-1)-first).a[POS+3];
-    else last_w=shade_one(compact ? unique.size()-1 : unique.back()-first).a[POS+3];
+    // Desktop uses the final W to classify the scene. The fixed Switch
+    // layout never reads it. Only a live strip/fan needs CPU vertices.
     if(!list) {
+        auto shade_one=[&](unsigned k) {
+            feed.read(compact ? unique[k] : first+k);
+            return shade_mapped(feed.in,map,reads);
+        };
         assembler.buffer[0]=shade_one(prev[0]);
         assembler.buffer[1]=shade_one(prev[1]);
         assembler.ready=true;
@@ -96,7 +95,7 @@ static bool submit_model(const VertexLoader &loader,const OutputMap &map,
 template<class Index>
 static bool submit_shaded(const MeshEntry *mesh,const std::vector<Vertex> &vertices,const std::vector<uint8_t> &clip,
                           const std::vector<int32_t> &slot,unsigned n,Index index_at) {
-    if(deferring || draw_log_state==2 || n<96 || n>262144 || !start_mesh(0)) return false;
+    if(deferring || draw_log_state==2 || n<48 || n>262144 || !start_mesh(0)) return false;
     unsigned topology=(regs[PRIMITIVE_CONFIG]>>8)&3;
     bool list=topology==0 || topology==3;
     if(list ? (assembler.list_count || n%3) : (assembler.ready || assembler.next!=0)) return false;
@@ -105,7 +104,8 @@ static bool submit_shaded(const MeshEntry *mesh,const std::vector<Vertex> &verti
     dst.reserve(list ? n : (n-2)*3);
     auto at=[&](unsigned i){ return unsigned(slot[index_at(i)]); };
     auto triangle=[&](unsigned a,unsigned b,unsigned c) {
-        if(clip[a]&clip[b]&clip[c]) return true;
+        // Horizontal rejection uses the final vertex shader frustum in wide mode.
+        if(clip[a]&clip[b]&clip[c]&(wideCandidate?~12u:~0u)) return true;
         // Handle crossings of the eye plane with the existing CPU clipper.
         if((clip[a]|clip[b]|clip[c])&64) return false;
         dst.push_back(a); dst.push_back(b); dst.push_back(c);

@@ -11,7 +11,7 @@ GAME := $(patsubst $(GEN)/%.c,$(OUT)/%.o,$(wildcard $(GEN)/*.c))
 .PHONY: all game media package
 .DELETE_ON_ERROR:
 all: $(OUT)/nsmb2.nro
-package: $(OUT)/nsmb2.nro extracted/NSMB2-EUR.cxi extracted/shared-font.bcfnt extracted/mii.romfs
+package: $(OUT)/nsmb2.nro build/nx/actors.n2a extracted/NSMB2-EUR.cxi extracted/shared-font.bcfnt extracted/mii.romfs
 	python3 tools/verify_extraction.py extracted/NSMB2-EUR.cxi
 	mkdir -p dist/switch/nsmb2_nx
 	cp $^ dist/switch/nsmb2_nx/
@@ -49,7 +49,11 @@ $(OUT)/%.o: $(RT)/src/%.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OUT)/arm_ops.o: $(RT)/src/arm_ops.c | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/main.o: switch/main.c | $(OUT)
+PORTLIBS := $(DEVKITPRO)/portlibs/switch
+$(OUT)/settings.o: switch/settings.c switch/settings.h switch/editor.inc switch/course_play.inc switch/course_view.inc switch/course_art.h | $(OUT)
+	$(CC) $(CFLAGS) -I$(PORTLIBS)/include/freetype2 -I$(PORTLIBS)/include -c $< -o $@
+$(OUT)/switch/display.o $(OUT)/switch/deko.o $(OUT)/switch/runtime.o: switch/settings.h
+$(OUT)/main.o: switch/main.c switch/session.inc switch/audio.inc switch/settings.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/switch/%.o: switch/%.cpp $(PATCHED)/stamp switch/lifetime.h
 	mkdir -p $(@D)
@@ -74,8 +78,8 @@ test-light-packets: | $(OUT)
 test-shaders: $(OUT)/native.cpp
 	g++ -O2 -ffp-contract=off -fno-math-errno -std=c++20 -Iswitch -I$(OUT) -I$(RT)/src -I$(RT)/src/video switch/test_shader.cpp $(RT)/src/video/shader.cpp -o $(OUT)/test-shaders
 	$(OUT)/test-shaders
-$(OUT)/nsmb2.elf: $(addprefix $(OUT)/,switch/runtime.o switch/display.o switch/deko.o src/shared_font.o src/save_storage.o native.o) $(MEDIA) $(OUT)/main.o $(OUT)/arm_ops.o $(KERNEL) $(GAME) | $(OUT)
-	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -specs=$(NX)/switch.specs -Wl,--gc-sections $^ -L$(NX)/lib -ldeko3d -lnx -lm -o $@
+$(OUT)/nsmb2.elf: $(addprefix $(OUT)/,switch/runtime.o switch/display.o switch/deko.o src/shared_font.o src/save_storage.o native.o) $(MEDIA) $(OUT)/main.o $(OUT)/settings.o $(OUT)/arm_ops.o $(KERNEL) $(GAME) | $(OUT)
+	$(CXX) -I$(PATCHED)/src $(CXXFLAGS) -specs=$(NX)/switch.specs -Wl,--gc-sections,--wrap=f_003dda78,--wrap=f_003ddd24,--wrap=f_003dddb4,--wrap=f_00483c2c $^ -L$(NX)/lib -L$(PORTLIBS)/lib -ldeko3d -Wl,--start-group -lfreetype -lpng -lz -lbz2 -lharfbuzz -Wl,--end-group -lnx -lm -o $@
 $(OUT)/romfs/code.bin: extracted/nsmb2-eur/code.bin
 	echo '596068edc3508aa8822cc389461b585d530875b02a66070fc0af25fe88e98c94  $<' | sha256sum -c -
 	mkdir -p $(@D)
@@ -104,7 +108,7 @@ $(OUT)/SAMPLERS.glsl $(OUT)/tev.inc $(OUT)/romfs/tev.bin &: switch/raster.comp s
 $(OUT)/romfs/SAMPLERS.dksh: $(OUT)/SAMPLERS.glsl
 	mkdir -p $(@D)
 	$(TOOLS)/uam -s frag -o $@ $<
-$(OUT)/romfs/LOAD16.dksh $(OUT)/romfs/STORE16.dksh: $(OUT)/romfs/%.dksh: switch/surface.comp
+$(OUT)/romfs/LOAD16.dksh $(OUT)/romfs/STORE16.dksh $(OUT)/romfs/STORE4X.dksh: $(OUT)/romfs/%.dksh: switch/surface.comp
 	mkdir -p $(@D)
 	sed '1a #define $*' $< > $(OUT)/$*.glsl
 	$(TOOLS)/uam -s comp -o $@ $(OUT)/$*.glsl
@@ -113,8 +117,9 @@ $(OUT)/romfs/DECODE.dksh $(OUT)/romfs/GRAPHICS.dksh $(OUT)/romfs/IMPORT.dksh $(O
 	sed '1a #define $*' $< > $(OUT)/$*.glsl
 	$(TOOLS)/uam -s $(if $(filter GRAPHICS SAMPLERS,$*),frag,comp) -o $@ $(OUT)/$*.glsl
 $(OUT)/switch/deko.o: CXXFLAGS += -I$(OUT)
-$(OUT)/switch/deko.o: switch/graphics.inc switch/textures.inc $(OUT)/tev.inc
-$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh lit.dksh model.dksh mesh.dksh SAMPLERS.dksh tev.bin DECODE.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh LOAD16.dksh STORE16.dksh)
+$(OUT)/switch/deko.o $(OUT)/raster.o: switch/texture_sources.h
+$(OUT)/switch/deko.o: switch/render_scale.h switch/graphics.inc switch/textures.inc $(OUT)/tev.inc
+$(OUT)/nsmb2.nro: $(OUT)/nsmb2.elf $(OUT)/romfs/code.bin $(addprefix $(OUT)/romfs/,raster.dksh native.dksh lit.dksh model.dksh mesh.dksh SAMPLERS.dksh tev.bin DECODE.dksh GRAPHICS.dksh IMPORT.dksh EXPORT.dksh LOAD16.dksh STORE16.dksh STORE4X.dksh)
 	$(TOOLS)/nacptool --create 'NSMB2 deko3d' 'nsmb2_nx' '0.2' $(OUT)/app.nacp
 	$(TOOLS)/elf2nro $< $@ --nacp=$(OUT)/app.nacp --romfsdir=$(OUT)/romfs
 media: $(MEDIA)

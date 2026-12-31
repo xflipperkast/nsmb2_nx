@@ -22,10 +22,6 @@ static unsigned ui_combiner(const unsigned *p) {
 static bool eligible(const State &s) {
     if (s.wide || s.color_format > 4 ||
         (s.width | s.height) % 8 || (!s.blend && s.logic != 3)) return false;
-    for (int i=0; i<s.tev_count; ++i) {
-        auto &t=s.tev[i];
-        if (t.ccomb==6 || t.ccomb==7) return false;
-    }
     for (int i=0;i<3;i++) {
         const auto &t=s.tex[i];
         if (s.sample_tex[i] && ((t.width & (t.width-1)) || (t.height & (t.height-1)))) return false;
@@ -202,6 +198,9 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     auto depth=z ? z->depth : nullptr;
     static Words words;
     static Words records;
+    static TextureSources sources;
+    sources.ranges.clear();
+    sources.limit=0x400000;
     records.clear();
     static std::vector<Words> tiles;
     unsigned count=pixels/64;
@@ -221,16 +220,24 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
         }
         return pos;
     };
-    if(cb) ::sync_source(s.color,cb);
-    if(db) ::sync_source(depth,db);
-    words[0]=copy(s.color,cb);
-    words[1]=copy(depth,db);
+    // The two LCD passes share a padded target. Stage their planes
+    // directly from guest VRAM after the inline geometry and indices.
+    bool directPlanes=hardware && s.width==256 && s.height==416;
+    // Direct LCD inputs are first read by dispatch_tiles after its
+    // fence. Let the CPU pack the next batch during the previous draw.
+    if(!directPlanes) {
+        if(cb) ::sync_source(s.color,cb);
+        if(db) ::sync_source(depth,db);
+        words[0]=copy(s.color,cb);
+        words[1]=copy(depth,db);
+    }
     words[2]=s.width; words[3]=s.height;
     words[4]=s.color_format; words[5]=cb ? s.color_bpp : 0;
     words[6]=db ? z->depth_bpp : 0;
     std::map<std::pair<const void *,unsigned>,unsigned> uploads;
     struct ModelRange { const IndexedModel *model; unsigned first; };
-    std::vector<ModelRange> models;
+    static std::vector<ModelRange> models;
+    models.clear();
     unsigned duplicates=0,tris=0,projected=0,lightHits=0,lightCalls=0;
     for (size_t i=first;i<end;++i) {
         auto &d=batch[i];
@@ -254,8 +261,11 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
                 auto &pos=uploads[{t.data,t.bytes}];
                 if (!pos) {
                     ::sync_source(t.data,t.bytes);
-                    pos=copy(t.data,t.bytes);
-                    records.insert(records.end(),{pos,unsigned(words.size()),0,t.addr});
+                    if(hardware) pos=sources.add(t.data,t.bytes,t.addr);
+                    if(!pos) {
+                        pos=copy(t.data,t.bytes);
+                        records.insert(records.end(),{pos,unsigned(words.size()),0,t.addr});
+                    }
                 }
                 offset=pos;
             }
@@ -290,7 +300,18 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
         }
         float viewport[]={st.half_w,st.half_h,st.vx,st.vy,st.depth_scale,st.depth_offset};
         unsigned vp=hardware ? copy(viewport,sizeof viewport) : 0;
-        if(hardware && st.lighting) words[state+12]=pack_lights(*st.light,words);
+        if(hardware && st.lighting) {
+            unsigned lights=pack_lights(*st.light,words);
+            words[state+12]=lights;
+            // PICA source 2 is secondary fragment color. Conservatively
+            // inspect all operands, including alpha and unused arguments.
+            if(lights>1 && !(words[lights]&16u)) {
+                bool secondary=false;
+                for(int j=0;j<st.tev_count;j++) for(int k=0;k<3;k++)
+                    secondary|=st.tev[j].csrc[k]==2 || st.tev[j].asrc[k]==2;
+                if(!secondary) words[lights]|=128u;
+            }
+        }
         if(d.model && words[state+12]==1) expand_model(d);
         unsigned geometry=words.size();
         if(d.model) {
@@ -298,16 +319,32 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
             bool shaded=bool(model.shaded);
             static_assert(sizeof(Vertex)==96 && POS==0 && QUAT==4 && COLOR==8 &&
                           TEX0==12 && TEX1==14 && TEX0_W==16 && VIEW==18 && TEX2==22);
-            size_t endWord=geometry+(shaded ? 4+24*model.shaded->size() :
+            size_t endWord=geometry+(shaded ? 5 :
                                      IndexedModel::header+model.stream.size());
             if(endWord>0x400000) return false;
             if(shaded) {
-                words.insert(words.end(),{state,textures,vp,geometry});
-                copy(model.shaded->data(),model.shaded->size()*sizeof(Vertex));
+                // The batch retains the immutable mesh through dispatch.
+                // Stage it directly into the hardware vertex buffer.
+                auto ptr=reinterpret_cast<const uint8_t*>(model.shaded->data());
+                unsigned base=sources.add(ptr,model.shaded->size()*sizeof(Vertex),0,true);
+                if(!base) return false;
+                words.insert(words.end(),{state,textures,vp,geometry,base});
             } else {
                 words.insert(words.end(),{state,textures,vp,model.mode});
                 copy(model.constants,sizeof model.constants);
-                unsigned base=copy(model.stream.data(),model.stream.size()*4);
+                // The batch owns the packed input until dispatch. Keep
+                // the seven fetch descriptors inline and send the payload
+                // straight to GPU staging, just like shaded mesh input.
+                constexpr unsigned headerWords=15;
+                bool direct=directPlanes && model.stream.size()>=headerWords+256;
+                unsigned base=copy(model.stream.data(),direct ? headerWords*4 : model.stream.size()*4);
+                if(direct) {
+                    auto ptr=reinterpret_cast<const uint8_t*>(model.stream.data()+headerWords);
+                    unsigned dst=sources.add(ptr,(model.stream.size()-headerWords)*4,0,true);
+                    if(dst<base+headerWords) return false;
+                    for(unsigned k=1;k<headerWords;k+=2)
+                        words[base+k]+=4*(dst-base-headerWords);
+                }
                 words[base]=geometry;
             }
             models.push_back({&model,tris});
@@ -379,8 +416,14 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     words[8+count]=words.size();
     if(hardware) {
         words[7]=words.size();
-        if(words.size()+size_t(tris)*3>0x400000) return false;
+        if(words.size()+size_t(tris)*3>sources.limit) return false;
         words.resize(words.size()+tris*3);
+        if(directPlanes) {
+            unsigned base=(words.size()+15)&~15u;
+            if(base+(cb+db)/4>sources.limit) return false;
+            words[0]=base;
+            words[1]=base+cb/4;
+        }
         for(const auto &range:models) {
             auto out=words.data()+words[7]+3*range.first;
             memcpy(out,range.model->indices.data(),4*range.model->indices.size());
@@ -402,7 +445,7 @@ static bool submit_tiles(size_t first, size_t end,const State *z) {
     if(lightCalls) ::count_lighting(lightHits,lightCalls);
     if(duplicates) ::count_indexed(duplicates);
     if(projected) ::count_projected(projected);
-    if(!::dispatch_tiles(words,records,s.color,cb,depth,db,tris)) return false;
+    if(!::dispatch_tiles(words,records,sources,s.color,cb,depth,db,tris)) return false;
     for(const auto &range:models) model_vertices+=range.model->vertexCount;
     return true;
 }

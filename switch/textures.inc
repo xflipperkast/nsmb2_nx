@@ -8,23 +8,32 @@ template<class Emit>
 static unsigned emit_updates(const uint32_t *src,uint32_t *previous,unsigned len,
                              unsigned width,unsigned height,Emit emit) {
     unsigned tiles=width*height/64,step=len/tiles,skipped=0;
-    unsigned i=0;
-    for(unsigned row=0;row<height;row+=8) for(unsigned x=0;x<width;x+=8) {
-        unsigned offset=i++*step;
-        if(previous) {
-            if(!memcmp(src+offset,previous+offset,step*4)) {
-                ++skipped;
-                continue;
-            }
-            memcpy(previous+offset,src+offset,step*4);
+    // Animated atlases change only a few tiles among thousands. Compare
+    // whole spans first, then locate the exact changed tiles in each span.
+    for(unsigned first=0;first<tiles;first+=32) {
+        unsigned end=std::min(first+32,tiles);
+        if(previous && end-first>=8 && !memcmp(src+first*step,previous+first*step,(end-first)*step*4)) {
+            skipped+=end-first;
+            continue;
         }
-        emit(x,height-8-row);
+        for(unsigned i=first;i<end;i++) {
+            unsigned offset=i*step;
+            if(previous) {
+                if(!memcmp(src+offset,previous+offset,step*4)) {
+                    ++skipped;
+                    continue;
+                }
+                memcpy(previous+offset,src+offset,step*4);
+            }
+            emit((i%(width/8))*8,height-8-(i/(width/8))*8);
+        }
     }
     return skipped;
 }
 static std::atomic<unsigned> sampledDraws{},decodedTextures{};
 static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
-                            const std::vector<uint32_t> &records,std::vector<std::pair<unsigned,unsigned>> &needed) {
+                            const std::vector<uint32_t> &records,const TextureSources &sources,
+                            std::vector<std::pair<unsigned,unsigned>> &needed) {
     struct Entry {
         unsigned offset,width,height,fmt;
         std::vector<uint32_t> source;
@@ -42,9 +51,16 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
     auto samplers=reinterpret_cast<dk::SamplerDescriptor*>(base+0x20000);
     auto jobs=reinterpret_cast<uint32_t*>(base+0x40000);
     unsigned count=0,n=0;
-    std::unordered_map<unsigned,std::pair<unsigned,unsigned>> sizes;
+    struct Source {
+        unsigned length,address;
+        const uint32_t *data;
+        unsigned descriptor=0;
+        const uint32_t *settings=nullptr;
+    };
+    std::unordered_map<unsigned,Source> sizes;
+    for(const auto &r:sources.ranges) if(!r.vertex) sizes[r.start]={r.end-r.start,r.address,r.src};
     for(size_t i=0;i<records.size();i+=4)
-        if(!records[i+2]) sizes[records[i]]={records[i+1]-records[i],records[i+3]};
+        if(!records[i+2]) sizes[records[i]]={records[i+1]-records[i],records[i+3],w.data()+records[i]};
     constexpr DkWrapMode wrap[]={DkWrapMode_ClampToEdge,DkWrapMode_ClampToBorder,
         DkWrapMode_Repeat,DkWrapMode_MirroredRepeat,DkWrapMode_ClampToEdge,
         DkWrapMode_ClampToBorder,DkWrapMode_Repeat,DkWrapMode_Repeat};
@@ -59,9 +75,19 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
                 continue;
             }
             unsigned width=t[1],height=t[2];
-            auto [len,address]=sizes.at(t[0]);
+            auto &source=sizes.at(t[0]);
+            // Repeated bindings of this exact packet descriptor have
+            // already validated the bytes and emitted all decode work.
+            if(source.settings && !memcmp(t+1,source.settings+1,7*sizeof(unsigned))) {
+                memcpy(base+n*32,base+source.descriptor*32,32);
+                memcpy(base+0x20000+n*32,base+0x20000+source.descriptor*32,32);
+                continue;
+            }
+            source.settings=t;
+            source.descriptor=n;
+            unsigned len=source.length,address=source.address;
+            auto src=source.data;
             if(!len || width<8 || height<8 || width>2048 || height>2048) return reset();
-            auto src=w.data()+t[0];
             // Only a lookup hint. Verify all bytes, including ETC alpha.
             uint32_t key=len;
             for(unsigned k=0;k<16;k++) key=key*16777619u ^ src[k*len/16];
@@ -74,10 +100,10 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
                     hit=&e; break;
                 }
             }
-            unsigned stride=std::max(32u,width);
+            unsigned stride=(width+15u)&~15u;
             dk::ImageLayout layout;
             dk::ImageLayoutMaker{g.device}.setDimensions(width,height).setFormat(DkImageFormat_RGBA8_Unorm)
-                .setFlags(DkImageFlags_PitchLinear).setPitchStride(stride*4).initialize(layout);
+                .setFlags(DkImageFlags_CustomTileSize).setTileSize(DkTileSize_OneGob).initialize(layout);
             if(!hit) {
                 unsigned bytes=(layout.getSize()+511)&~511u;
                 unsigned tiles=width*height/64;
@@ -97,7 +123,9 @@ static bool prepareTextures(Compute &g,const std::vector<uint32_t> &w,
                     }
                 }
                 if(!hit) {
-                    if(bytes>g.texels.getSize()-used) return reset();
+                    unsigned align=layout.getAlignment();
+                    used=(used+align-1)&~(align-1);
+                    if(used>g.texels.getSize() || bytes>g.texels.getSize()-used) return reset();
                     hit=&cache.emplace(key,Entry{used,width,height,t[3],{src,src+len}})->second;
                     used+=bytes;
                 }

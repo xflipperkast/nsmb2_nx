@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 
-from compile_tev import generate, stages
+from compile_tev import generate, stages, variants
 
 src = Path("switch/deko.cpp").read_text()
 cache = src[src.index("struct CachedBatch"):src.index('\n}\n\nextern "C" bool deko_start')]
@@ -14,7 +14,7 @@ textures = Path("switch/textures.inc").read_text()
 entries = textures[textures.index("    struct Entry"):textures.index("    static unsigned used")]
 lookup = textures[textures.index("            uint32_t key=len;"):textures.index("            unsigned stride=")]
 pending = src[src.index("struct PendingDraw"):src.index("void count_indexed")]
-sync = src[src.index("void sync_source"):src.index("bool dispatch_tiles")]
+sync = src[src.index("void sync_source"):src.index("// Swap ownership")]
 video = Path("build/upstream/clockwork-master/runtime/src/video")
 reference = (video / "pica.cpp").read_text()
 reader = reference[reference.index("    void read(uint32_t index, Vec4"):reference.index("// ---- vertex shading")]
@@ -191,6 +191,39 @@ static void check_clear() {
             assert(writes[i]==unsigned(i>=32 && !(sampled && gap)));
         }
     }
+    {
+        std::vector<uint32_t> w(268),records={10,0,50,242};
+        w[2]=256; w[3]=416; w[7]=256;
+        w[12]=w[14]=1; w[17]=15; w[18]=0x01010000;
+        w[32]=3; w[35]=239; w[36]=399;
+        unsigned r=3840,b=6400<<16,a=294,c=b+2162;
+        unsigned xy[]={a,c,b,a,b,0,r,r+b,c,r,c,a};
+        for(unsigned j=0;j<12;j++){
+            unsigned t=50+48*(j/3);
+            w[t]=10; w[t+3+j%3]=xy[j]; w[256+j]=4*t+j%3;
+        }
+        assert(replacesView(w,records));
+        for(unsigned i:{12u,14u,17u,18u,26u,32u,35u,36u,52u,54u,101u}) {
+            w[i]^=1; assert(!replacesView(w,records)); w[i]^=1;
+        }
+        w.resize(310);
+        w[10]=(9u<<10)|1; w[18]=0x76760000;
+        w[270]=36; w[273]=12; w[274]=w[275]=2;
+        w[295]=0x33; w[296]=0xff; w[297]=0x11;
+        unsigned l=6217u<<16,h=r+(183u<<16);
+        unsigned rotated[]={r,h,l,r,l,0,b,l,h,b,h,r+b};
+        for(unsigned j=0;j<12;j++) {
+            unsigned t=50+48*(j/3),v=t+6+13*(j%3);
+            w[t+1]=270; w[t+3+j%3]=rotated[j];
+            w[v+1]=w[v+5]=0x3f800000;
+        }
+        assert(replacesView(w,records));
+        for(unsigned i:{10u,18u,57u,61u,102u,231u,270u,273u,274u,295u,297u}) {
+            unsigned old=w[i]; w[i]=0; assert(!replacesView(w,records)); w[i]=old;
+        }
+        records[3]|=1u<<31;
+        assert(!replacesView(w,records));
+    }
     for(unsigned bpp:{2u,3u,4u}) {
         std::vector<uint32_t> w(136);
         w[0]=8; w[1]=72; w[2]=w[3]=8; w[5]=w[6]=bpp; w[7]=136;
@@ -305,6 +338,16 @@ void check() {
 """ + textures[textures.index("template<class Emit>"):textures.index("static std::atomic<unsigned> sampledDraws")] + r"""
 static void test_textures() {
     for(unsigned step:{8u,16u,32u,48u,64u}) {
+        std::vector<uint32_t> current(72*step,123),previous=current;
+        std::vector<unsigned> changed;
+        current[31*step+1]++; current[32*step]++; current.back()++;
+        auto update=[&] { return emit_updates(current.data(),previous.data(),current.size(),64,72,
+            [&](unsigned x,unsigned y){changed.push_back(x/8+64-y);}); };
+        assert(update()==69 && previous==current);
+        assert((changed==std::vector<unsigned>{31,32,71}));
+        assert(update()==72 && changed.size()==3);
+    }
+    for(unsigned step:{8u,16u,32u,48u,64u}) {
         std::vector<uint32_t> current(step*6,42),previous=current;
         std::vector<unsigned> positions;
         auto update=[&](uint32_t *p) {
@@ -348,6 +391,20 @@ static void test_textures() {
 // GENERATED_TEV_TEST
 
 int main() {
+    {
+        unsigned a[27]{},b[27]{};
+        assert(sameSamplers(a,b) && samePipeline(a,b));
+        b[4]=1;
+        assert(!samePipeline(a,b) && sameSamplers(a,b));
+        a[0]=b[0]=32;
+        assert(!sameSamplers(a,b));
+        b[4]=0; b[12]=64;
+        assert(!samePipeline(a,b));
+        a[12]=32;
+        assert(samePipeline(a,b));
+        b[22]=3;
+        assert(!samePipeline(a,b));
+    }
     test_signatures();
     test_dependencies();
     mesh_test::check_feed();
@@ -443,6 +500,37 @@ int main() {
     }
 }
 """
+display = Path("switch/display.cpp").read_text()
+blit = "static const uint32_t *hdTop;\n"+display[display.index("template<bool doublePixels>"):display.index("static void displayScreen(")]
+test = test.replace("int main() {", blit + r"""
+int main() {
+    for(bool hd:{false,true}) {
+        std::vector<uint32_t> frame(1280*768), upper(832*480), lower(320*240);
+        for(unsigned i=0;i<upper.size();i++) upper[i]=i+1;
+        for(unsigned i=0;i<lower.size();i++) lower[i]=~i;
+        auto dst=reinterpret_cast<uint8_t*>(frame.data());
+        if(hd) blit<false>(dst,5120,40,120,upper.data(),832,800,480);
+        else blit<true>(dst,5120,40,120,upper.data(),400,800,480);
+        blit<false>(dst,5120,880,240,lower.data(),320,320,240);
+        for(unsigned y=0;y<768;y++) for(unsigned x=0;x<1280;x++) {
+            unsigned off=((y/128)*80+x/16)*2048+(y/8%16)*128+
+                         x/8%2*64+y/2%4*16+x/4%2*8+y%2*4+x%4;
+            unsigned expected=0;
+            if(x>=40 && x<840 && y>=120 && y<600)
+                expected=upper[hd ? (y-120)*832+x-40 : (y-120)/2*400+(x-40)/2];
+            if(x>=880 && x<1200 && y>=240 && y<480)
+                expected=lower[(y-240)*320+x-880];
+            assert(frame[off]==expected);
+        }
+        hdTop=upper.data();
+        wideBlit(dst,5120);
+        for(unsigned y=0;y<720;y++) for(unsigned x=0;x<1280;x++) {
+            unsigned off=((y/128)*80+x/16)*2048+(y/8%16)*128+
+                         x/8%2*64+y/2%4*16+x/4%2*8+y%2*4+x%4;
+            assert(frame[off]==upper[((2*y+1)*480/1440)*832+(2*x+1)*800/2560]);
+        }
+    }
+""")
 with tempfile.TemporaryDirectory() as tmp:
     patterns = [tuple(int(x,16) for x in line.split()) for line in
                 Path("switch/tev.txt").read_text().splitlines() if line.strip()]
@@ -454,6 +542,24 @@ with tempfile.TemporaryDirectory() as tmp:
         checks.append("{ unsigned p[]={" + ",".join(map(str,packet)) + "};")
         checks.append(f"assert(tev_mode(p,{len(words)//4})=={mode});")
         checks.append(f"p[0]^=0x80000000u; assert(!tev_mode(p,{len(words)//4})); }}")
+    for mode in (1, 3, 4, 11, 46):
+        prefix = tuple(int(x,16) for x in "2003 e4 ee 18 600f e3 33 10 ff d3 33 20".split())
+        if mode==46: prefix = prefix[:8]
+        words = prefix + patterns[mode-1][len(prefix):]
+        packet = [x for i in range(0,24,4) for x in (*words[i:i+4], 456)]
+        checks.append("{ unsigned p[]={" + ",".join(map(str,packet)) + "};")
+        checks.append(f"assert(overlay_mode(p,6)=={mode}); assert(!overlay_mode(p,5));")
+        # A stale buffer write only matters to suffixes that read the buffer.
+        expected = "!" if mode in (11,46) else ""
+        checks.append("p[8]|=0x1000; assert("+expected+"overlay_mode(p,6)); }")
+    # 3-1 water uses stage 1 to replace the entire previous color.
+    words = patterns[173]
+    packet = [x for i in range(0,24,4) for x in (*words[i:i+4], 456)]
+    checks.append("{ unsigned p[]={" + ",".join(map(str,packet)) + "};")
+    checks.append("p[0]=33; assert(overlay_mode(p,6)); p[3]|=0x2000; assert(!overlay_mode(p,6)); }")
+    for mode, flags, index in variants(patterns):
+        checks.append(f"assert(compact_mode({mode},{flags})=={index+1});")
+        checks.append(f"assert(compact_mode({mode},{flags ^ 0x10000})=={mode+len(patterns)});")
     checks.append("}")
     test = test.replace("// GENERATED_TEV_TEST", "\n".join(checks))
     exe = Path(tmp) / "test"
@@ -486,6 +592,7 @@ unsigned regs[1]{};
 using Vertex=unsigned;
 bool deferring=false;
 int draw_log_state=0;
+bool wideCandidate=false;
 bool start_mesh(unsigned) {return true;}
 unsigned clip[20]{};
 std::vector<unsigned> stream;
@@ -520,6 +627,37 @@ void check() {
 """
     test = test.replace("    mesh_test::check();", "    assembly_test::check(); mesh_test::check();")
     test = test.replace("namespace mesh_test {", "namespace assembly_test { void check(); }\nnamespace mesh_test {")
+    # Replay the generated small draw loop with index collisions, repeated
+    # indices and new transforms. Reusing an old draw's result must fail.
+    begin = pica.index("        struct Entry { uint32_t index; Vertex v; };")
+    short_loop = pica[begin:pica.index("        if(native) {", begin)]
+    test += r"""
+namespace short_draw_test {
+struct Vertex { float a[4]; };
+constexpr unsigned POS=0;
+void check() {
+    struct Stream {
+        std::vector<unsigned> seen;
+        void push(Vertex v) { seen.push_back(unsigned(v.a[3])); }
+    } assembler;
+    for(unsigned frame=1;frame<=8;frame++) for(bool indexed:{false,true}) {
+        unsigned n=511;
+        float w=0;
+        assembler.seen.clear();
+        auto index_at=[&](unsigned i) {
+            unsigned keys[]={0,0,255,255,256,256,0,511,65535,63,64,127,128,191,192};
+            return indexed ? keys[i%15] : i;
+        };
+        auto small_vertex=[&](unsigned i) { return Vertex{{0,0,0,float(i+frame)}}; };
+""" + short_loop + r"""
+        assert(assembler.seen.size()==n && w==index_at(n-1)+frame);
+        for(unsigned i=0;i<n;++i) assert(assembler.seen[i]==index_at(i)+frame);
+    }
+}
+}
+"""
+    test = test.replace("    assembly_test::check();", "    short_draw_test::check(); assembly_test::check();")
+    test = "namespace short_draw_test { void check(); }\n" + test
     workers = pica[pica.index("class Workers {"):pica.index("Workers *active_pool")]
     worker_test = r"""
 #include <algorithm>
@@ -529,11 +667,23 @@ void check() {
 #include <mutex>
 #include <thread>
 #include <vector>
-void nx_vertex_core(int) {}
+#include <atomic>
+static std::atomic<bool> blockWorkers{true};
+void nx_vertex_core(int) {
+    while(blockWorkers.load()) std::this_thread::yield();
+}
 """ + workers + r"""
 int main() {
     for(unsigned cycle=0;cycle<16;cycle++) {
         Workers pool;
+        if(!cycle) {
+            // Neither worker can claim a slice yet. The caller must
+            // finish all three slices without leaving a stale job.
+            unsigned visited=0;
+            pool.run(511,[&](size_t a,size_t b) { visited+=b-a; });
+            assert(visited==511);
+            blockWorkers=false;
+        }
         for(unsigned n=256;n<512;n++) {
             std::vector<unsigned> visits(n);
             pool.run(n,[&](size_t a,size_t b) {

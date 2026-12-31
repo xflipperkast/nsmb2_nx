@@ -29,6 +29,16 @@ for k in range(0,len(data),2144):
     modes.add(struct.unpack_from("I",data,k+99*4)[0])
     vao.transform(result,mode=gl.POINTS,vertices=1)
     actual = struct.unpack("15f",result.read())
+    # Bit 6 widens the horizontal field of view only for depth-tested
+    # scenery. No other vertex output may change.
+    state=struct.unpack_from("I",data,k+96*4)[0]
+    buffer.write(struct.pack("I",64),offset=8*4)
+    for depth in (1,4):
+        buffer.write(struct.pack("I",depth),offset=(state+4)*4)
+        vao.transform(result,mode=gl.POINTS,vertices=1)
+        wide=struct.unpack("15f",result.read())
+        assert wide[:1]+wide[2:]==actual[:1]+actual[2:]
+        assert math.isclose(wide[1],actual[1]*(1 if depth==1 else 15/16),rel_tol=1e-6,abs_tol=1e-7)
     ref = struct.unpack_from("24f",data,k+2048)
     x,y,z,w=ref[:4]
     def snap(a,size):

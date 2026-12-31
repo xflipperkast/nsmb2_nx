@@ -43,6 +43,13 @@ struct IndexedModel {
                  const uint32_t *gather=nullptr) {
         span=length;
         if(!length || length>65536) return false;
+        // Reserve once for the common single interleaved buffer and
+        // fixed attributes. Multiple streams can still grow as needed.
+        if(!gather) {
+            unsigned stride=0;
+            for(auto &field:fields) stride=std::max(stride,field.stride);
+            stream.reserve(15+7*5+(size_t(stride)*span+3)/4);
+        }
         stream.assign(15,0);
         unsigned done=0;
         for(unsigned i=0;i<7;i++) {

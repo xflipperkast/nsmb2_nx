@@ -1,16 +1,160 @@
 #version 460
 // RGB565 and D16 use a whole word for each horizontal pair of pixels.
 // One warp transfers an 8x8 tile, reversing Y between PICA and deko3d.
+#ifdef STORE4X
+layout(local_size_x=16,local_size_y=8) in;
+#else
 layout(local_size_x=4,local_size_y=8) in;
+#endif
 layout(std430,binding=0) buffer Memory { uint m[4194304]; };
+#ifdef STORE4X
+layout(std430,binding=1) readonly buffer Targets { uint pixels[4194304]; };
+#else
 layout(std430,binding=1) buffer Linear { uint pixels[2097152]; };
+#endif
 
+uint tiledWord(uint u,uint v) {
+    // A block is 16 vertically stacked 64-byte x 8-row GOBs.
+    // Each invocation reads two words at the same X on even/odd lines.
+    return (v>>6)*65536u+(u>>4)*2048u+((v>>2)&15u)*128u
+             +((u&8u)<<3)+((v&3u)<<4)+((u&4u)<<1)+(u&3u);
+}
+// The padded top surface is rotated into a separate host scanout.
+// Each invocation owns two guest pixels and eight physical samples.
+layout(std430,binding=2) writeonly buffer Screen { uint lcd[425984]; };
+uint expand565(uint v) {
+    uvec3 c=uvec3(v>>11,v>>5,v)&uvec3(31,63,31);
+    c=(c<<uvec3(3,2,3))|(c>>uvec3(2,4,2));
+    return 0xff000000u|c.r|(c.g<<8)|(c.b<<16);
+}
+// Swap the two samples and mask each pair into three independent sums.
+// Red can carry into bit 17, green starts at bit 21. Keep the rounded
+// sums separate until expanding to 8 bits per channel.
+uint sum565(uint pair) {
+    const uint mask=0x07e0f81fu;
+    return (pair&mask)+(((pair>>16)|(pair<<16))&mask);
+}
+uint resolve565(uint a,uint nextPair) {
+    uint sum=sum565(a)+sum565(nextPair)+0x00401002u;
+    uint r=(sum>>13)&31u,g=(sum>>23)&63u,b=(sum>>2)&31u;
+    return 0xff000000u|(r<<3)|(r>>2)|(g<<10)|((g>>4)<<8)|(b<<19)|((b>>2)<<16);
+}
+#ifdef STORE4X
+// Each lane resolves a 2x2 square. One lane per eight writes the guest
+// color and Z pair, with the same Morton order as the native converter.
+layout(std430,binding=3) readonly buffer Edge { uint edge[131072]; };
+shared uint block4[16][9];
+void main() {
+    // Give the guest writes to half of the first warp. Two consecutive
+    // GOBs in each group hold four guest rows, reversed in guest memory.
+    uint lane=gl_LocalInvocationIndex;
+    uint group=gl_WorkGroupID.y*256u+gl_WorkGroupID.x*2048u
+              +(gl_WorkGroupID.y>>3)*63488u;
+    bool strip=gl_WorkGroupID.y<8u;
+    uint linear=gl_WorkGroupID.y*8192u+gl_WorkGroupID.x*16u;
+    if(lane<16u) {
+        uint x=lane&3u,y=3u-(lane>>2);
+        uint pair=(y&1u)|((x&1u)<<1)|((y&2u)<<1)|((x&2u)<<2);
+        uint src=((103u-gl_WorkGroupID.y)>>1)*1024u+gl_WorkGroupID.x*32u
+                 +((1u-(gl_WorkGroupID.y&1u))<<4)+pair;
+        uint i=group+(x&1u)*8u+(x>>1)*64u+((lane>>2)&1u)*32u+(lane>>3)*128u;
+        if(strip) {
+            uint p=linear+x*4u+(lane>>2)*2048u;
+            m[m[0]+src]=(edge[p]&65535u)|(edge[p+2u]<<16);
+            if(m[6]!=0u) m[m[1]+src]=(edge[p+65536u]&65535u)|(edge[p+65538u]<<16);
+        } else {
+            m[m[0]+src]=(pixels[i]&65535u)|(pixels[i+2u]<<16);
+            if(m[6]!=0u) m[m[1]+src]=(pixels[i+2097152u]&65535u)|(pixels[i+2097154u]<<16);
+        }
+    }
+    uint col=gl_LocalInvocationID.x,row=gl_LocalInvocationID.y;
+    uint base=group+(row>>2)*128u+((col&8u)<<3)+((row&3u)<<4)+((col&4u)<<1)+(col&3u);
+    if((m[8]&8u)==0u) {
+        uint p=linear+row*1024u+col;
+        block4[col][row]=strip ? resolve565(edge[p],edge[p+512u])
+                               : resolve565(pixels[base],pixels[base+4u]);
+    }
+    barrier();
+    if((m[8]&8u)==0u) {
+        uint x=gl_LocalInvocationIndex>>3,y=gl_LocalInvocationIndex&7u;
+        uint dst=(511u-gl_WorkGroupID.x*16u-x)*832u+831u-gl_WorkGroupID.y*8u-y;
+        lcd[dst]=block4[x][y];
+    }
+}
+#else
+shared uint rotated[16][17];
 void main() {
     uint x=gl_LocalInvocationID.x,y=7u-gl_LocalInvocationID.y;
     uint pair=(y&1u)|((x&1u)<<1)|((y&2u)<<1)|((x&2u)<<2)|((y&4u)<<2);
     uint tile=(m[3]/8-1-gl_WorkGroupID.y)*(m[2]/8)+gl_WorkGroupID.x;
     uint src=tile*32+pair;
     uint pos=gl_GlobalInvocationID.y*(m[2]/2)+gl_GlobalInvocationID.x;
+    if((m[8]&4u)!=0u) {
+        uint u=gl_GlobalInvocationID.x*4u,v=gl_GlobalInvocationID.y*2u;
+        bool quad=(m[8]&16u)!=0u;
+        uint base=quad ? v*1024u+u : v*256u+u/2u;
+#ifdef LOAD16
+        if(quad) {
+            // Keep the entire padding on both ends of the rotated axis.
+            // Every other sample is overwritten before its first read.
+            if((m[8]&32u)!=0u) {
+                if(u<480u && v>=32u && v<800u) return;
+                uint a=m[m[0]+src],lo=(a&65535u)*65537u,hi=(a>>16)*65537u;
+                uint start=tiledWord(u,v);
+                for(uint j=0u;j<4u;j++) {
+                    uint i=start+(j&1u)*4u+(j>>1)*16u;
+                    pixels[i]=pixels[i+1u]=lo;
+                    pixels[i+2u]=pixels[i+3u]=hi;
+                }
+                return;
+            }
+            for(uint k=0u;k<2u;k++) {
+                if((m[8]&(1u<<k))!=0u || (k==1u && m[6]==0u)) continue;
+                uint a=m[m[k]+src],lo=(a&65535u)*65537u,hi=(a>>16)*65537u;
+                for(uint j=0u;j<4u;j++) {
+                    uint i=base+k*1048576u+j*512u;
+                    pixels[i]=pixels[i+1u]=lo;
+                    pixels[i+2u]=pixels[i+3u]=hi;
+                }
+            }
+            return;
+        }
+        if((m[8]&1u)==0u) {
+            uint a=m[m[0]+src];
+            pixels[base]=pixels[base+256u]=(a&65535u)*65537u;
+            pixels[base+1u]=pixels[base+257u]=(a>>16)*65537u;
+        }
+        if(m[6]!=0u && (m[8]&2u)==0u) {
+            uint a=m[m[1]+src],p=base+1048576u;
+            pixels[p]=pixels[p+256u]=(a&65535u)*65537u;
+            pixels[p+1u]=pixels[p+257u]=(a>>16)*65537u;
+        }
+#else
+        // A lane owns a 4x2 rectangle. Share its first row between
+        // full-resolution scanout and native-size guest readback.
+        uint stepX=quad?2u:1u;
+        uint a=pixels[base],b=pixels[base+stepX];
+        m[m[0]+src]=(a&65535u)|(b<<16);
+        if((m[8]&8u)==0u) {
+            uint lane=gl_LocalInvocationIndex;
+            uint col=x*4u,row=gl_LocalInvocationID.y*2u;
+            for(uint j=0u;j<2u;j++) {
+                uint left=j==0u?a:pixels[base+256u];
+                uint right=j==0u?b:pixels[base+257u];
+                rotated[col][row+j]=expand565(left);
+                rotated[col+1u][row+j]=expand565(left>>16);
+                rotated[col+2u][row+j]=expand565(right);
+                rotated[col+3u][row+j]=expand565(right>>16);
+            }
+            barrier();
+            uint dst=(511u-gl_WorkGroupID.x*16u-(lane>>4))*832u+831u-gl_WorkGroupID.y*16u-(lane&15u);
+            for(uint j=0u;j<16u;j+=2u)
+                lcd[dst-j*832u]=rotated[(lane>>4)+j][lane&15u];
+        }
+        if(m[6]!=0u) m[m[1]+src]=(pixels[base+1048576u]&65535u)|(pixels[base+1048576u+stepX]<<16);
+#endif
+        return;
+    }
 #ifdef LOAD16
     if((m[8]&1u)==0u) pixels[pos]=m[m[0]+src];
     if(m[6]!=0u && (m[8]&2u)==0u) pixels[pos+1048576u]=m[m[1]+src];
@@ -19,3 +163,5 @@ void main() {
     if(m[6]!=0u) m[m[1]+src]=pixels[pos+1048576u];
 #endif
 }
+
+#endif

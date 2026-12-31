@@ -1,5 +1,8 @@
 #include <deko3d.hpp>
 #include "log.h"
+#include "texture_sources.h"
+#include "render_scale.h"
+#include "settings.h"
 #include "video/color.h"
 #include <atomic>
 #include <array>
@@ -14,6 +17,15 @@
 // The shader reads one ordered list of primitive indices per 8x8 tile.
 // The first two ranges contain the guest's tiled color and depth buffers.
 namespace {
+constexpr unsigned hdBytes=832*512*4;
+unsigned hdSlot=3;
+// Latch the manual choice across a split pass and its final transfer.
+static unsigned passScale=topScale;
+static bool passWide,sourceWide,lcdWide[3]{};
+static std::atomic<unsigned> frames2{};
+static std::atomic<unsigned> frames4{},fallbackTransfers{},noDrawTransfers{};
+static bool drewLCD=false;
+const uint8_t *hdSource=nullptr;
 struct Compute {
     static void debug(void *, const char *context, DkResult result, const char *message) {
         if (FILE *f = fopen("sdmc:/switch/nsmb2_nx/gpu.log", "a")) {
@@ -22,12 +34,14 @@ struct Compute {
         }
     }
     dk::UniqueDevice device = dk::DeviceMaker{}.setCbDebug(debug).create();
-    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x380000}
+    dk::UniqueMemBlock code = dk::MemBlockMaker{device, 0x3a0000}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code).create();
     dk::UniqueMemBlock commands = dk::MemBlockMaker{device, 0x200000}.create();
     dk::UniqueMemBlock stamps = dk::MemBlockMaker{device, 0x1000}.create();
     dk::UniqueMemBlock images = dk::MemBlockMaker{device, 0x1000000}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
+    dk::UniqueMemBlock hd = dk::MemBlockMaker{device, 5*hdBytes}
+        .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
     dk::UniqueMemBlock linear = dk::MemBlockMaker{device, 0x800000}
         .setFlags(DkMemBlockFlags_GpuCached).create();
     dk::UniqueMemBlock data = dk::MemBlockMaker{device, 0x1000000}
@@ -38,15 +52,33 @@ struct Compute {
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image).create();
     dk::UniqueMemBlock descriptors = dk::MemBlockMaker{device, 0x440000}
         .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
+    // During a 4x split the first draw owns its entire command stream,
+    // descriptors and packet until the fence. The second list can record
+    // against the same targets, but must wait before reusing timestamps.
+    dk::UniqueMemBlock nextCommands, nextData, nextDescriptors;
+    bool rotatePacket() {
+        if(!nextCommands) {
+            nextCommands=dk::MemBlockMaker{device,commands.getSize()}.create();
+            nextData=dk::MemBlockMaker{device,data.getSize()}
+                .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
+            nextDescriptors=dk::MemBlockMaker{device,descriptors.getSize()}
+                .setFlags(DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached).create();
+        }
+        if(!nextCommands || !nextData || !nextDescriptors) return false;
+        std::swap(commands,nextCommands);
+        std::swap(data,nextData);
+        std::swap(descriptors,nextDescriptors);
+        return true;
+    }
     dk::Fence complete;
-    dk::Shader decode, sampled, load16, store16;
+    dk::Shader decode, sampled, load16, store16, store4x;
     dk::Shader shader, vertex, litVertex, modelVertex, meshVertex, fragment, unpack, pack;
     std::vector<dk::Shader> programs;
     bool loadPrograms() {
         FILE *file=fopen("romfs:/tev.bin","rb");
         if(!file) return false;
         uint32_t count=0,offset=0x100000;
-        bool ok=fread(&count,4,1,file)==1 && count>0 && count<=256;
+        bool ok=fread(&count,4,1,file)==1 && count>0 && count<=512;
         if(ok) programs.resize(count);
         for(unsigned i=0;ok && i<count;++i) {
             uint32_t bytes=0;
@@ -75,6 +107,7 @@ struct Compute {
                loadShader(modelVertex,"romfs:/model.dksh",0x300000) &&
                loadShader(meshVertex,"romfs:/mesh.dksh",0x320000) &&
                loadShader(load16,"romfs:/LOAD16.dksh",0x340000) &&
+               loadShader(store4x,"romfs:/STORE4X.dksh",0x380000) &&
                loadShader(store16,"romfs:/STORE16.dksh",0x360000) &&
                loadShader(fragment,"romfs:/GRAPHICS.dksh",0x60000) &&
                loadShader(unpack,"romfs:/IMPORT.dksh",0x80000) &&
@@ -104,9 +137,42 @@ std::atomic<unsigned> reusedTiles{};
 std::atomic<unsigned> hardwareTris{},computeTris{};
 std::atomic<long long> gpuNs{};
 #include "textures.inc"
+static std::atomic<unsigned> combinedDraws{},diffuseDraws{};
 static std::atomic<unsigned> meshInputs{}, specialized{}, generic{}, compactDraws{};
 #include "tev.inc"
+// One graphics producer publishes immutable combiner words. The profiler
+// writes only unseen runtime signatures, never constants or texture data.
+struct MissingMaterial {
+    unsigned count;
+    std::array<unsigned,24> code;
+};
+static MissingMaterial missing[256];
+static std::atomic<unsigned> published{};
+static void note_material(const unsigned *p,unsigned n) {
+    auto end=published.load(std::memory_order_relaxed);
+    if(!n || n>6 || end>=std::size(missing)) return;
+    MissingMaterial item{n,{}};
+    for(unsigned j=0;j<n;j++) memcpy(item.code.data()+4*j,p+5*j,16);
+    for(unsigned j=0;j<end;j++)
+        if(missing[j].count==n && missing[j].code==item.code) return;
+    missing[end]=item;
+    published.store(end+1,std::memory_order_release);
+}
+static void save_materials() {
+    static unsigned written=0;
+    auto end=published.load(std::memory_order_acquire);
+    if(written==end) return;
+    if(auto f=fopen("sdmc:/switch/nsmb2_nx/missing-tev.txt","a")) {
+        for(;written<end;written++) {
+            const auto &item=missing[written];
+            for(unsigned k=0;k<4*item.count;k++)
+                fprintf(f,"%x%c",item.code[k],k+1==4*item.count?'\n':' ');
+        }
+        fclose(f);
+    }
+}
 static std::atomic<unsigned> mergedPasses{},cleared{},noImport{},zClears{};
+static std::atomic<unsigned> fixedDepth{};
 static std::atomic<long long> savedBytes{},setupNs{},drawNs{},packNs{};
 #include "graphics.inc"
 struct CachedBatch {
@@ -114,6 +180,7 @@ struct CachedBatch {
     std::vector<uint8_t> color, depth;
     std::vector<uint32_t> records;
     uint64_t stamp=0;
+    bool external=false;
 };
 
 // Each record spans the draw state and its texture descriptors, followed by
@@ -202,7 +269,7 @@ extern "C" bool deko_start() {
     Compute::debug(nullptr, "compute", DkResult_Success, "64 writes passed");
     return true;
 }
-extern "C" void deko_stop() { gpu.reset(); }
+extern "C" void deko_stop() { save_materials(); gpu.reset(); }
 extern "C" unsigned deko_count(bool accelerated) {
     return (accelerated ? gpuTris : cpuTris).exchange(0);
 }
@@ -215,14 +282,26 @@ void count_lighting(unsigned hits,unsigned calls) {
 }
 void count_merge(unsigned n) { mergedPasses+=n; }
 static std::atomic<unsigned> monoPasses{},pairs16{},keptColor{},keptDepth{};
+static std::atomic<unsigned> predictedPairs{},badPairs{};
+void count_prediction(bool ok) {
+    ++predictedPairs;
+    if(!ok) ++badPairs;
+}
 void count_mono() { ++monoPasses; }
+static std::atomic<unsigned> scanJobs{},otherJobs{},drawsTop{},drawsOther{};
 void gpu_profile(FILE *f) {
+    save_materials();
+    fprintf(f," predicted=%u mismatch=%u",predictedPairs.exchange(0),badPairs.exchange(0));
+    fprintf(f," scale=%u adaptive=0 frames2=%u frames4=%u lcdFallback=%u lcdNoDraw=%u",settings_scale(),frames2.exchange(0),frames4.exchange(0),fallbackTransfers.exchange(0),noDrawTransfers.exchange(0));
+    fprintf(f," scanJobs=%u otherJobs=%u topTri=%u otherTri=%u",scanJobs.exchange(0),otherJobs.exchange(0),drawsTop.exchange(0),drawsOther.exchange(0));
     fprintf(f," mono=%u mesh_inputs=%u",monoPasses.exchange(0),meshInputs.exchange(0));
+    fprintf(f," fixed_z=%u",fixedDepth.exchange(0));
     fprintf(f," pairs16=%u kept_c=%u kept_z=%u",pairs16.exchange(0),keptColor.exchange(0),keptDepth.exchange(0));
     fprintf(f, " merged=%u clear=%u zclear=%u noimport=%u pre_ms=%.2f draw_ms=%.2f export_ms=%.2f",
             mergedPasses.exchange(0),cleared.exchange(0),zClears.exchange(0),noImport.exchange(0),
             setupNs.exchange(0)/1e6,drawNs.exchange(0)/1e6,packNs.exchange(0)/1e6);
     fprintf(f, " light_hits=%u light_total=%u",lightHits.exchange(0),lightCalls.exchange(0));
+    fprintf(f," combined=%u diffuse=%u",combinedDraws.exchange(0),diffuseDraws.exchange(0));
     fprintf(f, " compact=%u direct=%u generic=%u",compactDraws.exchange(0),specialized.exchange(0),generic.exchange(0));
     fprintf(f, " index_reuse=%u projected=%u pipelined=%u",indexedReuse.exchange(0),projected.exchange(0),deferred.exchange(0));
     fprintf(f, " gpu_ms=%.2f",gpuNs.exchange(0)/1e6);
@@ -244,17 +323,20 @@ struct PendingDraw {
     size_t cb,db;
     uint32_t co,zo;
     CachedBatch *cache;
-    bool graphics;
+    bool graphics,directDepth,intermediate;
 };
 static PendingDraw pending{};
+// The bottom LCD pass can overwrite staging without binding depth.
+// Preserve just the comparison bytes for the still-resident top Z16.
+static std::vector<uint8_t> directZ;
 
 void count_indexed(unsigned n) { indexedReuse+=n; }
 void count_projected(unsigned n) { projected+=n; }
 
-void finish_draw() {
+static void retire_draw(bool continuing) {
     if(!pending.cb && !pending.db) return;
     auto &g=*gpu;
-    auto [color,depth,cb,db,co,zo,cache,graphics]=pending;
+    auto [color,depth,cb,db,co,zo,cache,graphics,directDepth,intermediate]=pending;
     auto p=static_cast<uint32_t*>(g.data.getCpuAddr());
     using namespace std::chrono;
     auto before=steady_clock::now();
@@ -268,19 +350,37 @@ void finish_draw() {
         drawNs+=dkTimestampToNs(stamps[7]-stamps[5]);
         packNs+=dkTimestampToNs(stamps[3]-stamps[7]);
     }
+    wait+=duration_cast<nanoseconds>(done-before).count();
+    pending={};
+    // An immediate continuation renders into the same images. No guest
+    // read has intervened, so only the final pass needs a CPU copy.
+    if(continuing) return;
+    if(intermediate) {
+        g.cmd.clear();
+        g.cmd.addMemory(g.commands,0,g.commands.getSize());
+        exportIntermediate(g,db!=0);
+        g.cmd.barrier(DkBarrier_Primitives,0);
+        g.queue.submitCommands(g.cmd.finishList());
+        g.queue.signalFence(g.complete,true);
+        g.queue.flush();
+        if(g.complete.wait()!=DkResult_Success || g.queue.isInErrorState())
+            fatal("Intermediate export failed");
+    }
     // The CPU has not dirtied these cache lines since submission.
-    g.data.flushCpuCache(0, (co*4+cb+db+63)&~63u);
+    unsigned begin=co*4&~63u;
+    g.data.flushCpuCache(begin, ((co*4+cb+db+63)&~63u)-begin);
     if (cb) memcpy(color, p + co, cb);
     if (db) memcpy(depth, p + zo, db);
+    if(db && graphics && !cache && directDepth) directZ.assign(depth,depth+db);
     if (cache) {
         auto &hit=*cache;
         if (cb) hit.color.assign(color,color+cb);
         if (db) hit.depth.assign(depth,depth+db);
     }
-    wait+=duration_cast<nanoseconds>(done-before).count();
     download+=duration_cast<nanoseconds>(steady_clock::now()-done).count();
-    pending={};
 }
+
+void finish_draw() { retire_draw(false); }
 
 void sync_source(const void *src,size_t bytes) {
     auto overlaps=[&](uint8_t *ptr,size_t len) {
@@ -289,16 +389,93 @@ void sync_source(const void *src,size_t bytes) {
     if(overlaps(pending.color,pending.cb) || overlaps(pending.depth,pending.db)) finish_draw();
 }
 
-bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t cb, uint8_t *depth, size_t db, unsigned tris) {
+// Swap ownership with the destination LCD after the transfer fence.
+// Only the free slot is writable by the next graphics job.
+static unsigned hdLcd[3]={0,1,2};
+static bool hdValid[3]{};
+// A fifth slot keeps the frontend's current frame pinned even if the
+// guest reuses its LCD address before draw_lcd has taken the lock.
+static unsigned displayed=5, spare=4;
+static int hdIndex(unsigned addr) {
+    switch(addr) {
+        case 0x1f000000: return 0;
+        case 0x1f034000: return 1;
+        case 0x1f300000: return 2;
+        default: return -1;
+    }
+}
+void hdTransfer(const uint8_t *src,unsigned dst,bool match) {
+    bool drew=drewLCD;
+    drewLCD=false;
+    int i=hdIndex(dst);
+    if(i<0) return;
+    hdValid[i]=match && src && src==hdSource;
+    if(match && !hdValid[i]) {
+        ++fallbackTransfers;
+        if(!drew) ++noDrawTransfers;
+    }
+    if(hdValid[i]) {
+        finish_draw();
+        lcdWide[i]=sourceWide;
+        if(passScale==4) ++frames4; else ++frames2;
+        if(hdLcd[i]==displayed) {
+            std::swap(hdSlot,spare);
+            std::swap(spare,hdLcd[i]);
+        } else std::swap(hdSlot,hdLcd[i]);
+        hdSource=nullptr;
+    }
+}
+// The LCD slot stays pinned under the display lock. Invalidate once on
+// consumption so the renderer can start the next list immediately.
+void syncHD(unsigned slot) {
+    gpu->hd.flushCpuCache(slot*hdBytes,hdBytes);
+}
+void presentHD(const uint32_t *,unsigned,bool);
+bool hdPresent(unsigned addr,unsigned stride,unsigned format) {
+    unsigned offset=addr&0x3fff;
+    int i=hdIndex(addr-offset);
+    if(i<0 || !hdValid[i] || stride!=512 || (format&7)!=2 ||
+       offset/512>16 || offset%512>32 || (offset&1)) return false;
+    auto p=static_cast<const uint32_t*>(gpu->hd.getCpuAddr())+hdLcd[i]*(hdBytes/4);
+    presentHD(p+(32-offset%512)*832+2*(offset/512),hdLcd[i],lcdWide[i]);
+    displayed=hdLcd[i];
+    return true;
+}
+
+namespace pica { extern thread_local bool intermediateLCD; }
+thread_local bool topList=true;
+bool asyncGraphics(){return topScale==4;}
+extern "C" bool nx_async_display(){return asyncGraphics();}
+bool earlyTerrain(){ return topScale==4 && topList; }
+bool dispatch_tiles(Words &words, const Words &records, const TextureSources &sources, uint8_t *color, size_t cb, uint8_t *depth, size_t db, unsigned tris) {
     if(pending.cb || pending.db) ++deferred;
-    finish_draw();
+    // Texture reads overlapping a pending target already went through
+    // sync_source. Only carry matching supersampled color and depth within a list.
+    bool directPlanes=words[7] && words[0]>=words.size();
+    bool native16=words[7] && words[4]==pica::FB_RGB565 && words[5]==2 && (!db || words[6]==2);
+    if(native16 && db) for(size_t i=0;i<records.size();i+=4)
+        if(records[i+2] && words[records[i]+16]) { native16=false; break; }
+    bool continuing=pending.intermediate && directPlanes && native16 && topList &&
+                    pending.color==color && pending.depth==depth && pending.cb==cb && pending.db==db;
     auto &g = *gpu;
+    bool overlap=continuing && topScale==4 && g.rotatePacket();
+    if(!overlap) retire_draw(continuing);
     auto p = static_cast<uint32_t *>(g.data.getCpuAddr());
     if (g.queue.isInErrorState()) return false;
-    // The packet contains every texture, target, uniform and triangle. Reuse
+    // A packet with external textures cannot be replayed by byte comparison. Reuse
     // requires an exact match, including the initial depth and stencil values.
     static CachedBatch cache[16];
-    bool cacheable=words.size() <= 0x180000;
+    extern uint8_t *recomp_mem;
+    bool mainSurface=words[2]==256 && words[3]==416 && color==recomp_mem+0x1f0b8000;
+    auto planes=continuing ? 0u : clear_planes(words,color,depth);
+    if(mainSurface) drewLCD=true;
+    // The startup logo uses short depthless quad lists before the LCD
+    // viewport registers stabilize. Supersample ambiguous splash draws.
+    bool top=mainSurface && (topList || (native16 &&
+        ((!db && tris<=8) || upperView(words,records))));
+    if(top) { ++scanJobs; drawsTop+=tris; } else { ++otherJobs; drawsOther+=tris; }
+    if(top || color==hdSource) hdSource=nullptr;
+    bool cacheable=!directPlanes && words.size() <= 0x180000;
     static uint64_t serial=0;
     auto *best=&cache[0];
     CachedBatch *recent=nullptr;
@@ -311,7 +488,7 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     }
     auto &hit=*best;
     if(cacheable) hit.stamp=++serial;
-    if (cacheable && hit.input==words) {
+    if (!top && cacheable && sources.ranges.empty() && !hit.external && hit.input==words) {
         if (cb) memcpy(color,hit.color.data(),cb);
         if (db) memcpy(depth,hit.depth.data(),db);
         reused += tris;
@@ -322,7 +499,16 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     // Reserve the usual output offsets even when the initial pixels can
     // be reconstructed with a hardware clear. Do not upload those planes.
     static const CachedBatch *lastColor=nullptr,*lastDepth=nullptr;
-    auto planes=clear_planes(words);
+    static unsigned lastScale=0,lastZScale=0;
+    if(!continuing) passScale=settings_scale();
+    unsigned scale=top && native16 ? passScale : 1;
+    // The previous fence made its readback visible. Compare before
+    // staging overwrites the block, even when geometry size changes.
+    static unsigned oldColor=0,oldBpp=0;
+    bool previousDirect=oldColor && oldBpp==words[6];
+    unsigned prevC=oldColor;
+    oldColor=0;
+    if(db && !directPlanes) directZ.clear();
     if(!words[7]) {
         memcpy(p,words.data(),words.size()*sizeof(uint32_t));
         if(cacheable && recent) restore_tiles(*recent,words,records,p);
@@ -333,33 +519,59 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     g.cmd.clear();
     g.cmd.addMemory(g.commands, 0, g.commands.getSize());
     g.cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr());
+    bool saveDepth=false,intermediate=false;
     if(words[7]) {
         // The native color/depth rectangle remains intact in g.images
         // through a CPU cache hit or compute-only packet. Every graphics
         // submission replaces its owning references before cache rotation.
-        bool native16=words[4]==pica::FB_RGB565 && words[5]==2 && (!db || words[6]==2);
-        if(native16 && db) for(size_t i=0;i<records.size();i+=4)
-            if(records[i+2] && words[records[i]+16]) { native16=false; break; }
-        unsigned resident=0;
+        unsigned resident=continuing ? (db ? 3u : 1u) : 0u;
         if(native16) {
             ++pairs16;
             auto sameSize=[&](const CachedBatch *b) {
                 return b && b->input[2]==words[2] && b->input[3]==words[3];
             };
-            if(!(planes&1) && sameSize(lastColor) && lastColor->color.size()==cb &&
+            if(!continuing && directPlanes && previousDirect && lastScale==scale) {
+                if(!(planes&1) && !memcmp(p+prevC,color,cb)) { ++keptColor; resident|=1; }
+            }
+            if(!continuing && directPlanes && db && lastZScale==scale && !(planes&2) && directZ.size()==db &&
+               !memcmp(directZ.data(),depth,db)) { ++keptDepth; resident|=2; }
+            if(directPlanes) {
+                oldColor=words[0]; oldBpp=words[6];
+            }
+            if(!directPlanes && lastScale==scale && !(planes&1) && sameSize(lastColor) && lastColor->color.size()==cb &&
                !memcmp(lastColor->color.data(),words.data()+words[0],cb)) {
                 ++keptColor;
                 resident|=1;
             }
-            if(db && !(planes&2) && sameSize(lastDepth) && lastDepth->depth.size()==db &&
+            if(!directPlanes && db && lastZScale==scale && !(planes&2) && sameSize(lastDepth) && lastDepth->depth.size()==db &&
                !memcmp(lastDepth->depth.data(),words.data()+words[1],db)) {
                 ++keptDepth;
                 resident|=2;
             }
         }
-        drawGraphics(g,words,records,planes,native16,resident);
+        if(db && !native16) directZ.clear();
+        saveDepth=directPlanes && native16 && db;
+        intermediate=scale>1 && directPlanes && pica::intermediateLCD;
+        bool scanout=top && !pica::intermediateLCD;
+        // Both terrain and later geometry must use the same projection.
+        if(!continuing) {
+            passWide=false;
+            unsigned mode=settings_wide();
+            if(mode && scale>1 && db && topList) {
+                SceneLayers layers;
+                for(size_t j=0;j+3<records.size();j+=4) if(records[j+2]) {
+                    auto s=words.data()+records[j];
+                    unsigned material=tev_mode(words.data()+records[j+1]+24,s[0]&255);
+                    layers.observe(material,s[0]>>10,s[4],s[5]);
+                }
+                passWide=layers.wide(mode);
+            }
+        }
+        if(scale>1 && scanout) { hdSource=color; sourceWide=passWide; }
+        drawGraphics(g,words,records,sources,planes,native16,resident,scale,scanout,intermediate,color,depth);
         lastColor=native16 && cacheable ? &hit : nullptr;
-        if(db) lastDepth=lastColor;
+        lastScale=scale;
+        if(db) { lastDepth=lastColor; lastZScale=scale; }
         else if(cacheable && lastDepth==&hit) lastDepth=nullptr;
         hardwareTris+=tris;
     } else {
@@ -372,16 +584,18 @@ bool dispatch_tiles(Words &words, const Words &records, uint8_t *color, size_t c
     g.cmd.barrier(DkBarrier_Primitives,0);
     g.cmd.reportCounter(DkCounter_Timestamp,g.stamps.getGpuAddr()+16);
     if (g.queue.isInErrorState()) fatal("deko3d queue failed before submission");
-    g.data.flushCpuCache(0, (words.size()*4+63)&~63u);
+    if(!words[7]) g.data.flushCpuCache(0, (words.size()*4+63)&~63u);
     auto submitted = steady_clock::now();
+    if(overlap) retire_draw(true);
     g.queue.submitCommands(g.cmd.finishList());
     g.queue.signalFence(g.complete,true);
     g.queue.flush();
-    pending={color,depth,cb,db,words[0],words[1],cacheable?&hit:nullptr,words[7]!=0};
+    pending={color,depth,cb,db,words[0],words[1],cacheable?&hit:nullptr,words[7]!=0,saveDepth,intermediate};
     totalBytes += words.size()*4;
     if(cacheable) {
         // The submitted commands read g.data. Rotate host storage instead
         // of copying another full packet into the reuse cache.
+        hit.external=!sources.ranges.empty();
         hit.input.swap(words);
         hit.records=records;
     }

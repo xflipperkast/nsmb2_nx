@@ -9,7 +9,7 @@ ctx = gl.create_standalone_context(require=430)
 ctx.simple_framebuffer((1, 1)).use()
 packet = ctx.buffer(reserve=1 << 24)
 packet.bind_to_storage_buffer(0)
-linear = ctx.buffer(reserve=1 << 23)
+linear = ctx.buffer(reserve=1 << 24)
 linear.bind_to_storage_buffer(1)
 source = Path("switch/surface.comp").read_text().replace("#version 460", "#version 430")
 load = ctx.compute_shader(source.replace("#version 430", "#version 430\n#define LOAD16"))
@@ -44,6 +44,109 @@ for width, height in ((8, 8), (48, 80), (256, 416)):
         expected = tiled[0].tobytes() + (tiled[1].tobytes() if depth else bytes(size * 2))
         assert packet.read(size * 4, 36) == expected
 print("30 surface load/store combinations passed")
+
+# Exercise 2x import, then overwrite with distinct subpixels so nearest
+# duplication cannot accidentally pass the display rotation check.
+screen = ctx.buffer(reserve=832*512*4)
+screen.bind_to_storage_buffer(2)
+packet.write(struct.pack("9I", 9, 9 + size // 2, width, height, 2, 2, 2, 0, 4))
+load.run(32, 52)
+ctx.memory_barrier()
+for i in range(2):
+    doubled = array("H", (planes[i][y//2*256+x//2] for y in range(832) for x in range(512)))
+    assert linear.read(size*8, i << 22) == doubled.tobytes()
+    for j in range(len(doubled)):
+        doubled[j] ^= (j & 1) | ((j >> 8) & 2)
+    linear.write(doubled.tobytes(), i << 22)
+store.run(32, 52)
+ctx.memory_barrier()
+assert packet.read(size*4, 36) == tiled[0].tobytes()+tiled[1].tobytes()
+rgb = array("I", screen.read())
+for y in range(832):
+    for x in range(512):
+        v = planes[0][y//2*256+x//2] ^ (x & 1) ^ ((y & 1)*2)
+        r, g, b = v >> 11, (v >> 5) & 63, v & 31
+        assert rgb[(511-x)*832+831-y] == (0xff000000 | r*8 | r>>2 |
+            (g*4 | g>>4)<<8 | (b*8 | b>>2)<<16)
+# A continued offscreen pass may need guest pixels without LCD export.
+packet.write(struct.pack("I",12),32)
+screen.clear()
+store.run(32,52)
+ctx.memory_barrier()
+assert screen.read() == bytes(832*512*4)
+assert packet.read(size*4,36) == tiled[0].tobytes()+tiled[1].tobytes()
+for skip in (1,2,3):
+    packet.write(struct.pack("I",4|skip),32)
+    linear.clear()
+    load.run(32,52)
+    ctx.memory_barrier()
+    for i in range(2):
+        data = linear.read(size*8,i<<22)
+        if skip & (1<<i):
+            assert data == bytes(size*8)
+        else:
+            assert array("H",data)[::2] == array("H",(planes[i][y//2*256+x] for y in range(832) for x in range(256)))
+print("2x color, depth and all 425984 rotated samples passed")
+
+def swizzle(raw):
+    # Walk the hardware blocks in address order, 16 bytes at a time.
+    blocks=bytearray(len(raw))
+    for pos in range(0,len(raw),16):
+        block,inside=divmod(pos,8192)
+        gob,line=divmod(inside,512)
+        x=block%32*64+line//256*32+(line//32%2)*16
+        y=block//32*128+gob*8+(line//64%4)*2+line//16%2
+        src=y*2048+x
+        blocks[pos:pos+16]=raw[src:src+16]
+    return blocks
+
+# 4x internally, resolved to a 2x LCD. Give all four subpixels distinct
+# colors to exercise rounding, channel carries and orientation.
+packet.write(struct.pack("I",20),32)
+linear.clear()
+load.run(32,52)
+ctx.memory_barrier()
+imported=linear.read()
+edge=ctx.buffer(reserve=1<<19)
+edge.bind_to_storage_buffer(3)
+for i in range(2):
+    samples=array("H",imported[i<<22:(i<<22)+size*32])
+    for y in range(1664):
+        row=planes[i][y//4*256:y//4*256+256]
+        for x in range(4):
+            assert samples[y*1024+x:(y+1)*1024:4]==row
+    for j in range(len(samples)):
+        samples[j] ^= ((j&3)*0x1234)^(((j>>10)&3)*0x3210)
+    blocks=swizzle(samples.tobytes())
+    edge.write(samples.tobytes()[:1<<18],i<<18)
+    # Poison the raw first block row so every edge read must use the copy.
+    linear.write(bytes(1<<18)+blocks[1<<18:],i<<23)
+    if not i: colors=samples
+# Verify the partial import preserves depth and all untouched interior samples.
+before=linear.read()
+linear.clear()
+packet.write(struct.pack("I",54),32)
+load.run(32,52)
+ctx.memory_barrier()
+border=array("H",imported[:size*32])
+for y in range(64,1600):
+    border[y*1024:y*1024+960]=array("H",[0])*960
+assert linear.read(size*32)==swizzle(border.tobytes())
+assert linear.read(1<<23,1<<23)==bytes(1<<23)
+linear.write(before)
+packet.write(struct.pack("I",20),32)
+store4=ctx.compute_shader(source.replace("#version 430", "#version 430\n#define STORE4X"))
+store4.run(32,104)
+ctx.memory_barrier()
+assert packet.read(size*4,36)==tiled[0].tobytes()+tiled[1].tobytes()
+rgb=array("I",screen.read())
+for y in range(832):
+    for x in range(512):
+        k=y*2048+x*2
+        taps=[colors[k+d] for d in (0,1,1024,1025)]
+        r,g,b=[(sum((c>>s)&mask for c in taps)+2)//4 for s,mask in ((11,31),(5,63),(0,31))]
+        assert rgb[(511-x)*832+831-y]==(0xff000000|r*8|r>>2|(g*4|g>>4)<<8|(b*8|b>>2)<<16)
+print("4x import, native depth/color and four-tap LCD resolve passed")
 
 source = Path("switch/native.vert").read_text().replace(
     "#version 460", "#version 430\n#define MODEL_LIGHTS\n#define SHADED_MESH")
